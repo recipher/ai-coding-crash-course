@@ -7,10 +7,13 @@ import { getUserById } from "~/services/userService";
 import { Card, CardContent, CardFooter, CardHeader } from "~/components/ui/card";
 import { Button } from "~/components/ui/button";
 import { Skeleton } from "~/components/ui/skeleton";
-import { AlertTriangle, BookOpen, GraduationCap, Plus, Users } from "lucide-react";
+import { AlertTriangle, BarChart3, BookOpen, GraduationCap, Plus, Users } from "lucide-react";
 import { CourseImage } from "~/components/course-image";
 import { data, isRouteErrorResponse } from "react-router";
 import { CourseStatus, UserRole } from "~/db/schema";
+import { getInstructorOverview } from "~/services/analyticsService";
+import { readPeriod } from "~/lib/analytics-period";
+import { InstructorOverview } from "~/components/instructor-overview";
 
 export function meta() {
   return [
@@ -56,7 +59,10 @@ export async function loader({ request }: Route.LoaderArgs) {
     };
   });
 
-  return { courses: coursesWithStats };
+  const period = readPeriod(new URL(request.url).searchParams.get("period"));
+  const overview = getInstructorOverview(currentUserId, period, new Date());
+
+  return { courses: coursesWithStats, period, overview };
 }
 
 function statusBadge(status: string) {
@@ -121,7 +127,7 @@ export function HydrateFallback() {
 export default function InstructorDashboard({
   loaderData,
 }: Route.ComponentProps) {
-  const { courses } = loaderData;
+  const { courses, period, overview } = loaderData;
 
   return (
     <div className="mx-auto max-w-7xl p-6 lg:p-8">
@@ -148,6 +154,25 @@ export default function InstructorDashboard({
           </Button>
         </Link>
       </div>
+
+      {overview.hasReportableCourses ? (
+        <InstructorOverview
+          period={period}
+          revenue={overview.revenue}
+          grouping={overview.grouping}
+          series={overview.series}
+        />
+      ) : (
+        <div className="mb-10 flex flex-col items-center justify-center rounded-lg border border-dashed py-10 text-center">
+          <BarChart3 className="mb-3 size-10 text-muted-foreground/50" />
+          <h2 className="text-lg font-medium">
+            Publish a course to start seeing analytics
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Revenue from your published and archived courses will appear here.
+          </p>
+        </div>
+      )}
 
       {courses.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-16 text-center">
