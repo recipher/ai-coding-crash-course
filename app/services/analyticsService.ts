@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, inArray, lt, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, lt, sql, type SQL } from "drizzle-orm";
 import { db } from "~/db";
 import {
   coupons,
@@ -42,7 +42,26 @@ function reportableCoursesOf(instructorId: number) {
 /** A condition on `courses` choosing which courses a figure covers. */
 type CourseScope = SQL | undefined;
 
-function purchasesBetween(scope: CourseScope, { start, end }: DateRange) {
+/**
+ * A figure for each course in a grouped query, keyed by course id. Courses
+ * with nothing to count are missing, so readers supply the empty value.
+ */
+type ByCourse<T> = Map<number, T>;
+
+function byCourse<T>(rows: { courseId: number; value: T }[]): ByCourse<T> {
+  return new Map(rows.map((row) => [row.courseId, row.value]));
+}
+
+/** Purchases of scoped courses made during the range. */
+function purchasedWithin(scope: CourseScope, { start, end }: DateRange) {
+  return and(
+    scope,
+    gte(purchases.createdAt, start.toISOString()),
+    lt(purchases.createdAt, end.toISOString())
+  );
+}
+
+function purchasesBetween(scope: CourseScope, range: DateRange) {
   return db
     .select({
       amountPaid: purchases.amountPaid,
@@ -50,14 +69,23 @@ function purchasesBetween(scope: CourseScope, { start, end }: DateRange) {
     })
     .from(purchases)
     .innerJoin(courses, eq(purchases.courseId, courses.id))
-    .where(
-      and(
-        scope,
-        gte(purchases.createdAt, start.toISOString()),
-        lt(purchases.createdAt, end.toISOString())
-      )
-    )
+    .where(purchasedWithin(scope, range))
     .all();
+}
+
+function revenueByCourse(scope: CourseScope, range: DateRange) {
+  return byCourse(
+    db
+      .select({
+        courseId: purchases.courseId,
+        value: sql<number>`sum(${purchases.amountPaid})`,
+      })
+      .from(purchases)
+      .innerJoin(courses, eq(purchases.courseId, courses.id))
+      .where(purchasedWithin(scope, range))
+      .groupBy(purchases.courseId)
+      .all()
+  );
 }
 
 function sumAmounts(rows: { amountPaid: number }[]) {
@@ -83,15 +111,6 @@ function bucketRevenue(
   }));
 }
 
-function hasReportableCourses(instructorId: number) {
-  const row = db
-    .select({ id: courses.id })
-    .from(courses)
-    .where(reportableCoursesOf(instructorId))
-    .get();
-  return row !== undefined;
-}
-
 /**
  * The first purchase matching `scope` (a condition on purchases and their
  * course), which anchors the "all time" window. Null when there is none.
@@ -106,100 +125,152 @@ function earliestPurchaseDate(scope: CourseScope): Date | null {
   return row?.first ? new Date(row.first) : null;
 }
 
-function countEnrollmentsBetween(scope: CourseScope, { start, end }: DateRange) {
+/** Enrollments in scoped courses made during the range. */
+function enrolledWithin(scope: CourseScope, { start, end }: DateRange) {
+  return and(
+    scope,
+    gte(enrollments.enrolledAt, start.toISOString()),
+    lt(enrollments.enrolledAt, end.toISOString())
+  );
+}
+
+function countEnrollmentsBetween(scope: CourseScope, range: DateRange) {
   const row = db
     .select({ count: sql<number>`count(*)` })
     .from(enrollments)
     .innerJoin(courses, eq(enrollments.courseId, courses.id))
-    .where(
-      and(
-        scope,
-        gte(enrollments.enrolledAt, start.toISOString()),
-        lt(enrollments.enrolledAt, end.toISOString())
-      )
-    )
+    .where(enrolledWithin(scope, range))
     .get();
   return row?.count ?? 0;
 }
 
-/** Ids of every lesson in the scoped courses, as a subquery. */
-function lessonIdsIn(scope: CourseScope) {
-  return db
-    .select({ id: lessons.id })
-    .from(lessons)
-    .innerJoin(modules, eq(lessons.moduleId, modules.id))
-    .innerJoin(courses, eq(modules.courseId, courses.id))
-    .where(scope);
+function enrollmentsByCourse(scope: CourseScope, range: DateRange) {
+  return byCourse(
+    db
+      .select({
+        courseId: enrollments.courseId,
+        value: sql<number>`count(*)`,
+      })
+      .from(enrollments)
+      .innerJoin(courses, eq(enrollments.courseId, courses.id))
+      .where(enrolledWithin(scope, range))
+      .groupBy(enrollments.courseId)
+      .all()
+  );
 }
 
 /**
- * Distinct users who watched video or completed a lesson (with a completion
- * date) in the scoped courses during the range.
+ * Each distinct (student, course) pair where the student watched video or
+ * completed a lesson (with a completion date) in a scoped course during the
+ * range, as a subquery. UNION de-duplicates, so doing both counts once.
  */
-function countActiveStudentsBetween(
-  scope: CourseScope,
-  { start, end }: DateRange
-) {
+function activityWithin(scope: CourseScope, { start, end }: DateRange) {
   const from = start.toISOString();
   const to = end.toISOString();
   const watchers = db
-    .select({ userId: videoWatchEvents.userId })
+    .select({ userId: videoWatchEvents.userId, courseId: modules.courseId })
     .from(videoWatchEvents)
+    .innerJoin(lessons, eq(videoWatchEvents.lessonId, lessons.id))
+    .innerJoin(modules, eq(lessons.moduleId, modules.id))
+    .innerJoin(courses, eq(modules.courseId, courses.id))
     .where(
       and(
-        inArray(videoWatchEvents.lessonId, lessonIdsIn(scope)),
+        scope,
         gte(videoWatchEvents.createdAt, from),
         lt(videoWatchEvents.createdAt, to)
       )
     );
   const completers = db
-    .select({ userId: lessonProgress.userId })
+    .select({ userId: lessonProgress.userId, courseId: modules.courseId })
     .from(lessonProgress)
+    .innerJoin(lessons, eq(lessonProgress.lessonId, lessons.id))
+    .innerJoin(modules, eq(lessons.moduleId, modules.id))
+    .innerJoin(courses, eq(modules.courseId, courses.id))
     .where(
       and(
-        inArray(lessonProgress.lessonId, lessonIdsIn(scope)),
+        scope,
         eq(lessonProgress.status, LessonProgressStatus.Completed),
         gte(lessonProgress.completedAt, from),
         lt(lessonProgress.completedAt, to)
       )
     );
-  // UNION de-duplicates, so a user who did both counts once.
-  return watchers.union(completers).all().length;
+  return watchers.union(completers).as("activity");
 }
+
+/** Distinct students active in any scoped course during the range. */
+function countActiveStudentsBetween(scope: CourseScope, range: DateRange) {
+  const activity = activityWithin(scope, range);
+  const row = db
+    .select({ count: sql<number>`count(distinct ${activity.userId})` })
+    .from(activity)
+    .get();
+  return row?.count ?? 0;
+}
+
+function activeStudentsByCourse(scope: CourseScope, range: DateRange) {
+  const activity = activityWithin(scope, range);
+  return byCourse(
+    db
+      .select({ courseId: activity.courseId, value: sql<number>`count(*)` })
+      .from(activity)
+      .groupBy(activity.courseId)
+      .all()
+  );
+}
+
+/** Completed ÷ all enrollments, or null when there are none. */
+const completionRateSql = sql<number | null>`
+  cast(count(${enrollments.completedAt}) as real) / nullif(count(*), 0)`;
 
 /**
  * All-time completion figures from enrollment completion timestamps. With no
  * enrollments there is no rate; with no completions there is no average.
  */
 function completionStats(scope: CourseScope) {
-  const rows = db
+  const rate = db
+    .select({ value: completionRateSql })
+    .from(enrollments)
+    .innerJoin(courses, eq(enrollments.courseId, courses.id))
+    .where(scope)
+    .get();
+  const completed = db
     .select({
       enrolledAt: enrollments.enrolledAt,
       completedAt: enrollments.completedAt,
     })
     .from(enrollments)
     .innerJoin(courses, eq(enrollments.courseId, courses.id))
-    .where(scope)
+    .where(and(scope, isNotNull(enrollments.completedAt)))
     .all();
-  const durations = rows.flatMap((row) =>
-    row.completedAt
-      ? [Date.parse(row.completedAt) - Date.parse(row.enrolledAt)]
-      : []
+  const durations = completed.map(
+    (row) => Date.parse(row.completedAt!) - Date.parse(row.enrolledAt)
   );
   return {
-    completionRate: rows.length ? durations.length / rows.length : null,
+    completionRate: rate?.value ?? null,
     averageTimeToCompleteMs: durations.length
       ? durations.reduce((total, ms) => total + ms, 0) / durations.length
       : null,
   };
 }
 
-/** The instructor's published and archived courses, by title. */
-function reportableCourses(instructorId: number) {
+function completionRateByCourse(scope: CourseScope) {
+  return byCourse(
+    db
+      .select({ courseId: enrollments.courseId, value: completionRateSql })
+      .from(enrollments)
+      .innerJoin(courses, eq(enrollments.courseId, courses.id))
+      .where(scope)
+      .groupBy(enrollments.courseId)
+      .all()
+  );
+}
+
+/** The scoped courses, by title. */
+function coursesIn(scope: CourseScope) {
   return db
     .select({ id: courses.id, title: courses.title })
     .from(courses)
-    .where(reportableCoursesOf(instructorId))
+    .where(scope)
     .orderBy(asc(courses.title), asc(courses.id))
     .all();
 }
@@ -226,8 +297,17 @@ export function getInstructorOverview(
       ? countEnrollmentsBetween(scope, window.previous)
       : null,
   };
+
+  // One row per course. Each figure is one grouped query sharing its card's
+  // filter, so the rows follow the card definitions.
+  const courseList = coursesIn(scope);
+  const revenue = revenueByCourse(scope, window);
+  const enrolled = enrollmentsByCourse(scope, enrollmentWindow);
+  const completion = completionRateByCourse(scope);
+  const active = activeStudentsByCourse(scope, activity.current);
+
   return {
-    hasReportableCourses: hasReportableCourses(instructorId),
+    hasReportableCourses: courseList.length > 0,
     revenue: {
       current: sumAmounts(current),
       previous: window.previous
@@ -242,17 +322,13 @@ export function getInstructorOverview(
     ...completionStats(scope),
     grouping: window.grouping,
     series: bucketRevenue(window, current),
-    // One row per course, each figure defined exactly as its card is.
-    courses: reportableCourses(instructorId).map((course) => {
-      const courseScope = eq(courses.id, course.id);
-      return {
-        ...course,
-        revenue: sumAmounts(purchasesBetween(courseScope, window)),
-        newEnrollments: countEnrollmentsBetween(courseScope, enrollmentWindow),
-        completionRate: completionStats(courseScope).completionRate,
-        activeStudents: countActiveStudentsBetween(courseScope, activity.current),
-      };
-    }),
+    courses: courseList.map((course) => ({
+      ...course,
+      revenue: revenue.get(course.id) ?? 0,
+      newEnrollments: enrolled.get(course.id) ?? 0,
+      completionRate: completion.get(course.id) ?? null,
+      activeStudents: active.get(course.id) ?? 0,
+    })),
   };
 }
 
