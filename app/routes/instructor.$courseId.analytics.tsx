@@ -1,14 +1,14 @@
 import { Link, data, isRouteErrorResponse } from "react-router";
 import type { Route } from "./+types/instructor.$courseId.analytics";
 import { requireUserId } from "~/lib/access.server";
-import { getCourseById } from "~/services/courseService";
 import { getUserById } from "~/services/userService";
-import { getCourseAnalytics, readPeriod } from "~/services/analyticsService";
+import { getCourseAnalytics } from "~/services/analyticsService";
+import { readPeriod } from "~/lib/analytics-period";
 import { UserRole } from "~/db/schema";
-import { PeriodPicker } from "~/components/instructor-overview";
+import { PeriodPicker } from "~/components/period-picker";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "~/components/ui/card";
 import { Button } from "~/components/ui/button";
-import { formatCurrency } from "~/lib/utils";
+import { formatCurrency, formatPercent } from "~/lib/utils";
 import { AlertTriangle, ArrowLeft } from "lucide-react";
 
 export function meta({ loaderData }: Route.MetaArgs) {
@@ -32,32 +32,28 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     throw data("Invalid course ID.", { status: 400 });
   }
 
-  const course = getCourseById(courseId);
-  if (!course) {
-    throw data("Course not found.", { status: 404 });
-  }
-  if (course.instructorId !== userId) {
-    throw data("You can only view analytics for your own courses.", { status: 403 });
-  }
-
   const period = readPeriod(new URL(request.url).searchParams.get("period"));
   const analytics = getCourseAnalytics(userId, courseId, period, new Date());
   if (!analytics) {
-    // Owned but not published or archived.
-    throw data("Analytics are available once the course is published.", { status: 404 });
+    // Missing, owned by another instructor, or still a draft.
+    throw data("Analytics are available for your own published courses.", { status: 404 });
   }
 
   return { analytics, period };
 }
 
-function percent(part: number, whole: number) {
-  return whole === 0 ? 0 : Math.round((part / whole) * 100);
+/** part ÷ whole, or null when the whole is zero. */
+function fractionOf(part: number, whole: number) {
+  return whole === 0 ? null : part / whole;
 }
 
-function Bar({ value }: { value: number }) {
+function Bar({ fraction }: { fraction: number | null }) {
   return (
     <div className="h-2 w-full rounded-full bg-muted">
-      <div className="h-2 rounded-full bg-primary" style={{ width: `${value}%` }} />
+      <div
+        className="h-2 rounded-full bg-primary"
+        style={{ width: `${(fraction ?? 0) * 100}%` }}
+      />
     </div>
   );
 }
@@ -121,16 +117,16 @@ export default function CourseAnalytics({ loaderData }: Route.ComponentProps) {
                     <h3 className="mb-2 text-sm font-semibold">{mod.moduleTitle}</h3>
                     <ul className="space-y-2">
                       {mod.lessons.map((lesson) => {
-                        const rate = percent(lesson.completed, enrolledStudents);
+                        const rate = fractionOf(lesson.completed, enrolledStudents);
                         return (
                           <li
                             key={lesson.lessonId}
                             className="grid grid-cols-[minmax(0,1fr)_8rem_6rem] items-center gap-3 text-sm"
                           >
                             <span className="truncate">{lesson.title}</span>
-                            <Bar value={rate} />
+                            <Bar fraction={rate} />
                             <span className="text-right text-muted-foreground">
-                              {rate}% ({lesson.completed})
+                              {formatPercent(rate)} ({lesson.completed})
                             </span>
                           </li>
                         );
@@ -165,7 +161,7 @@ export default function CourseAnalytics({ loaderData }: Route.ComponentProps) {
                     ) : (
                       <span className="shrink-0 text-right">
                         <span className="font-medium">
-                          {percent(quiz.passed, quiz.attempted)}%
+                          {formatPercent(fractionOf(quiz.passed, quiz.attempted))}
                         </span>{" "}
                         <span className="text-muted-foreground">
                           ({quiz.passed} of {quiz.attempted} passed)
@@ -199,7 +195,7 @@ export default function CourseAnalytics({ loaderData }: Route.ComponentProps) {
                     {seats.sold - seats.redeemed} unused
                   </span>
                 </div>
-                <Bar value={percent(seats.redeemed, seats.sold)} />
+                <Bar fraction={fractionOf(seats.redeemed, seats.sold)} />
               </div>
             )}
           </CardContent>
@@ -236,7 +232,7 @@ export default function CourseAnalytics({ loaderData }: Route.ComponentProps) {
                       <td className="py-2 text-right">{row.purchases}</td>
                       <td className="py-2 text-right">{formatCurrency(row.revenue)}</td>
                       <td className="py-2 text-right text-muted-foreground">
-                        {percent(row.revenue, revenue)}%
+                        {formatPercent(fractionOf(row.revenue, revenue) ?? 0)}
                       </td>
                     </tr>
                   ))}

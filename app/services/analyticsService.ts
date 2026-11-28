@@ -3,7 +3,7 @@
 // `now` is always passed in so periods are deterministic; this module never
 // reads the clock.
 
-import { and, asc, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, lt, sql, type Column, type SQL } from "drizzle-orm";
 import { db } from "~/db";
 import {
   CourseStatus,
@@ -19,10 +19,7 @@ import {
   quizzes,
   videoWatchEvents,
 } from "~/db/schema";
-import type { Grouping, Period } from "~/lib/analytics-period";
-
-export { PERIODS, readPeriod } from "~/lib/analytics-period";
-export type { Grouping, Period, PeriodKey } from "~/lib/analytics-period";
+import { readPeriod, type Grouping, type Period, type Span } from "~/lib/analytics-period";
 
 // ─── Windows ───
 
@@ -49,10 +46,18 @@ function addUtcDays(date: Date, days: number) {
   return new Date(date.getTime() + days * DAY_MS);
 }
 
+/** Moves by whole calendar months, keeping the day of month and time of day. */
 function addUtcMonths(date: Date, months: number) {
-  return new Date(
-    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + months, date.getUTCDate())
-  );
+  const moved = new Date(date);
+  moved.setUTCMonth(moved.getUTCMonth() + months);
+  return moved;
+}
+
+/** `date` moved back by `span`: N × 24 hours, or N calendar months. */
+function before(date: Date, span: Span) {
+  return span.unit === "day"
+    ? addUtcDays(date, -span.count)
+    : addUtcMonths(date, -span.count);
 }
 
 /** Exclusive upper bound that still includes a record stamped exactly at `now`. */
@@ -60,59 +65,62 @@ function endOf(now: Date) {
   return new Date(now.getTime() + 1).toISOString();
 }
 
+/** Records dated within `window`. */
+function within(column: Column, window: Window) {
+  return and(gte(column, window.start), lt(column, window.end));
+}
+
 interface PeriodWindows {
   current: Window;
-  /** The equally long window immediately before `current`; null for "all time". */
+  /** The equally long window ending where `current` starts; null for "all time". */
   previous: Window | null;
 }
 
-/**
- * Resolves a period against `now`. Bounded periods cover whole UTC days (whole
- * months for 12m) ending with the one containing `now`. "All time" starts at the
- * month of `earliest` — the earliest relevant record — or the current month.
- */
-function resolveWindows(
-  period: Period,
-  now: Date,
-  earliest: string | null
-): PeriodWindows {
-  const end = endOf(now);
-  const today = startOfUtcDay(now);
-  const thisMonth = startOfUtcMonth(now);
-
-  const days = (count: number): PeriodWindows => {
-    const start = addUtcDays(today, -(count - 1));
-    return {
-      current: { start: start.toISOString(), end },
-      previous: {
-        start: addUtcDays(start, -count).toISOString(),
-        end: start.toISOString(),
-      },
-    };
+/** The `span` ending at `now`, and the equally long span before it. */
+function rollingWindows(span: Span, now: Date): { current: Window; previous: Window } {
+  const start = before(now, span);
+  return {
+    current: { start: start.toISOString(), end: endOf(now) },
+    previous: { start: before(start, span).toISOString(), end: start.toISOString() },
   };
+}
 
-  switch (period.key) {
-    case "7d":
-      return days(7);
-    case "30d":
-      return days(30);
-    case "90d":
-      return days(90);
-    case "12m": {
-      const start = addUtcMonths(thisMonth, -11);
-      return {
-        current: { start: start.toISOString(), end },
-        previous: {
-          start: addUtcMonths(start, -12).toISOString(),
-          end: start.toISOString(),
-        },
-      };
-    }
-    case "all": {
-      const first = earliest ? startOfUtcMonth(new Date(earliest)) : thisMonth;
-      return { current: { start: first.toISOString(), end }, previous: null };
-    }
-  }
+/**
+ * Resolves a period against `now`. Bounded periods are rolling windows ending at
+ * `now`. "All time" starts at the month of `earliest` — the earliest relevant
+ * record — or the current month.
+ */
+function resolveWindows(period: Period, now: Date, earliest: string | null): PeriodWindows {
+  if (period.span) return rollingWindows(period.span, now);
+  const first = startOfUtcMonth(earliest ? new Date(earliest) : now);
+  return { current: { start: first.toISOString(), end: endOf(now) }, previous: null };
+}
+
+// ─── Metrics ───
+
+export interface Metric {
+  value: number;
+  /** The previous period's value, or null for "all time". */
+  previous: number | null;
+}
+
+/** Measures the current window, and the previous one when there is one. */
+function metric(windows: PeriodWindows, measure: (window: Window) => number): Metric {
+  return {
+    value: measure(windows.current),
+    previous: windows.previous ? measure(windows.previous) : null,
+  };
+}
+
+function sumOf(values: Iterable<number>) {
+  let total = 0;
+  for (const value of values) total += value;
+  return total;
+}
+
+/** Completed ÷ total, or null when there is nothing to divide by. */
+function rateOf(completed: number, total: number) {
+  return total === 0 ? null : completed / total;
 }
 
 // ─── Included courses ───
@@ -137,35 +145,55 @@ function hasIncludedCourses(instructorId: number) {
   return row !== undefined;
 }
 
-/** Purchases of included courses dated within `window`; join `courses` to use it. */
-function purchasesWithin(instructorId: number, window: Window) {
-  return and(
-    includedCourses(instructorId),
-    gte(purchases.createdAt, window.start),
-    lt(purchases.createdAt, window.end)
-  );
-}
+// ─── Dated records ───
+// Purchases and enrollments are both course records with a date; the queries
+// below work on either.
 
-function revenueBetween(instructorId: number, window: Window) {
+const PURCHASES = { table: purchases, courseId: purchases.courseId, date: purchases.createdAt };
+const ENROLLMENTS = {
+  table: enrollments,
+  courseId: enrollments.courseId,
+  date: enrollments.enrolledAt,
+};
+type DatedRecords = typeof PURCHASES | typeof ENROLLMENTS;
+
+/** The earliest date among records matching `where`, which can filter on `courses`. */
+function earliestOf(records: DatedRecords, where: SQL | undefined) {
   const row = db
-    .select({ total: sql<number>`coalesce(sum(${purchases.amountPaid}), 0)` })
-    .from(purchases)
-    .innerJoin(courses, eq(purchases.courseId, courses.id))
-    .where(purchasesWithin(instructorId, window))
+    .select({ earliest: sql<string | null>`min(${records.date})` })
+    .from(records.table)
+    .innerJoin(courses, eq(records.courseId, courses.id))
+    .where(where)
     .get();
-  return row?.total ?? 0;
+  return row?.earliest ?? null;
 }
 
-/** Revenue within `window` keyed by course id; courses without sales are absent. */
-function revenueByCourse(instructorId: number, window: Window) {
+/** `aggregate` over the instructor's included-course records in `window`, keyed by course id. */
+function totalsByCourse(
+  records: DatedRecords,
+  aggregate: SQL<number>,
+  instructorId: number,
+  window: Window
+) {
   const rows = db
-    .select({ courseId: courses.id, total: sql<number>`sum(${purchases.amountPaid})` })
-    .from(purchases)
-    .innerJoin(courses, eq(purchases.courseId, courses.id))
-    .where(purchasesWithin(instructorId, window))
+    .select({ courseId: courses.id, total: aggregate })
+    .from(records.table)
+    .innerJoin(courses, eq(records.courseId, courses.id))
+    .where(and(includedCourses(instructorId), within(records.date, window)))
     .groupBy(courses.id)
     .all();
   return new Map(rows.map((row) => [row.courseId, row.total]));
+}
+
+// ─── Revenue ───
+
+/** Revenue within `window` keyed by course id; courses without sales are absent. */
+function revenueByCourse(instructorId: number, window: Window) {
+  return totalsByCourse(PURCHASES, sql<number>`sum(${purchases.amountPaid})`, instructorId, window);
+}
+
+function revenueBetween(instructorId: number, window: Window) {
+  return sumOf(revenueByCourse(instructorId, window).values());
 }
 
 export interface SeriesBucket {
@@ -174,11 +202,16 @@ export interface SeriesBucket {
   revenue: number;
 }
 
-/** Bucket start dates covering `window`, stepping by the period's grouping. */
+/**
+ * Bucket start dates covering `window`, stepping by the period's grouping. The
+ * first bucket starts on the UTC day (or month) containing the window's start,
+ * so the first and last buckets can be partial.
+ */
 function bucketStarts(grouping: Grouping, window: Window): Date[] {
   const starts: Date[] = [];
   const end = new Date(window.end);
-  let cursor = new Date(window.start);
+  const start = new Date(window.start);
+  let cursor = grouping === "month" ? startOfUtcMonth(start) : startOfUtcDay(start);
   while (cursor < end) {
     starts.push(cursor);
     cursor =
@@ -205,7 +238,7 @@ function revenueSeries(
     .select({ day, total: sql<number>`sum(${purchases.amountPaid})` })
     .from(purchases)
     .innerJoin(courses, eq(purchases.courseId, courses.id))
-    .where(purchasesWithin(instructorId, window))
+    .where(and(includedCourses(instructorId), within(purchases.createdAt, window)))
     .groupBy(day)
     .all();
 
@@ -222,57 +255,15 @@ function revenueSeries(
   return buckets;
 }
 
-function earliestPurchase(instructorId: number) {
-  const row = db
-    .select({ earliest: sql<string | null>`min(${purchases.createdAt})` })
-    .from(purchases)
-    .innerJoin(courses, eq(purchases.courseId, courses.id))
-    .where(includedCourses(instructorId))
-    .get();
-  return row?.earliest ?? null;
-}
-
 // ─── Enrollments ───
-
-/** Enrollments in included courses dated within `window`; join `courses` to use it. */
-function enrollmentsWithin(instructorId: number, window: Window) {
-  return and(
-    includedCourses(instructorId),
-    gte(enrollments.enrolledAt, window.start),
-    lt(enrollments.enrolledAt, window.end)
-  );
-}
-
-function enrollmentsBetween(instructorId: number, window: Window) {
-  const row = db
-    .select({ count: sql<number>`count(*)` })
-    .from(enrollments)
-    .innerJoin(courses, eq(enrollments.courseId, courses.id))
-    .where(enrollmentsWithin(instructorId, window))
-    .get();
-  return row?.count ?? 0;
-}
 
 /** Enrollments within `window` keyed by course id; courses with none are absent. */
 function enrollmentsByCourse(instructorId: number, window: Window) {
-  const rows = db
-    .select({ courseId: courses.id, count: sql<number>`count(*)` })
-    .from(enrollments)
-    .innerJoin(courses, eq(enrollments.courseId, courses.id))
-    .where(enrollmentsWithin(instructorId, window))
-    .groupBy(courses.id)
-    .all();
-  return new Map(rows.map((row) => [row.courseId, row.count]));
+  return totalsByCourse(ENROLLMENTS, sql<number>`count(*)`, instructorId, window);
 }
 
-function earliestEnrollment(instructorId: number) {
-  const row = db
-    .select({ earliest: sql<string | null>`min(${enrollments.enrolledAt})` })
-    .from(enrollments)
-    .innerJoin(courses, eq(enrollments.courseId, courses.id))
-    .where(includedCourses(instructorId))
-    .get();
-  return row?.earliest ?? null;
+function enrollmentsBetween(instructorId: number, window: Window) {
+  return sumOf(enrollmentsByCourse(instructorId, window).values());
 }
 
 /**
@@ -298,11 +289,6 @@ function completionStats(instructorId: number) {
   };
 }
 
-/** Completed ÷ all enrollments, or null when there are no enrollments. */
-function rateOf(completed: number, total: number) {
-  return total === 0 ? null : completed / total;
-}
-
 /** All-time completion rate keyed by course id; courses with no enrollments are absent. */
 function completionRateByCourse(instructorId: number) {
   const rows = db
@@ -321,37 +307,36 @@ function completionRateByCourse(instructorId: number) {
 
 // ─── Active students ───
 
+/** Active students always cover the 7 days ending at `now`, whatever the period. */
+const ACTIVE_STUDENTS_SPAN = readPeriod("7d").span!;
+
 /**
  * Distinct (course, user) pairs where the user watched a video, or had a lesson
  * marked complete, in one of the instructor's included courses during `window`.
  * The SQL union dedupes users who did both in the same course.
  */
 function activePairs(instructorId: number, window: Window) {
+  const includedLessons = db
+    .select({ lessonId: lessons.id, courseId: modules.courseId })
+    .from(lessons)
+    .innerJoin(modules, eq(lessons.moduleId, modules.id))
+    .innerJoin(courses, eq(modules.courseId, courses.id))
+    .where(includedCourses(instructorId))
+    .as("included_lessons");
+
   const watched = db
-    .select({ courseId: courses.id, userId: videoWatchEvents.userId })
+    .select({ courseId: includedLessons.courseId, userId: videoWatchEvents.userId })
     .from(videoWatchEvents)
-    .innerJoin(lessons, eq(videoWatchEvents.lessonId, lessons.id))
-    .innerJoin(modules, eq(lessons.moduleId, modules.id))
-    .innerJoin(courses, eq(modules.courseId, courses.id))
-    .where(
-      and(
-        includedCourses(instructorId),
-        gte(videoWatchEvents.createdAt, window.start),
-        lt(videoWatchEvents.createdAt, window.end)
-      )
-    );
+    .innerJoin(includedLessons, eq(videoWatchEvents.lessonId, includedLessons.lessonId))
+    .where(within(videoWatchEvents.createdAt, window));
   const completed = db
-    .select({ courseId: courses.id, userId: lessonProgress.userId })
+    .select({ courseId: includedLessons.courseId, userId: lessonProgress.userId })
     .from(lessonProgress)
-    .innerJoin(lessons, eq(lessonProgress.lessonId, lessons.id))
-    .innerJoin(modules, eq(lessons.moduleId, modules.id))
-    .innerJoin(courses, eq(modules.courseId, courses.id))
+    .innerJoin(includedLessons, eq(lessonProgress.lessonId, includedLessons.lessonId))
     .where(
       and(
-        includedCourses(instructorId),
         eq(lessonProgress.status, LessonProgressStatus.Completed),
-        gte(lessonProgress.completedAt, window.start),
-        lt(lessonProgress.completedAt, window.end)
+        within(lessonProgress.completedAt, window)
       )
     );
   return watched.union(completed).all();
@@ -369,19 +354,6 @@ function activeStudentsByCourse(instructorId: number, window: Window) {
     counts.set(courseId, (counts.get(courseId) ?? 0) + 1);
   }
   return counts;
-}
-
-/** The 7 days ending at `now` and the 7 before, regardless of the selected period. */
-function activeStudentWindows(now: Date): { current: Window; previous: Window } {
-  const end = endOf(now);
-  const start = new Date(now.getTime() - 7 * DAY_MS).toISOString();
-  return {
-    current: { start, end },
-    previous: {
-      start: new Date(new Date(start).getTime() - 7 * DAY_MS).toISOString(),
-      end: start,
-    },
-  };
 }
 
 // ─── Per-course rows ───
@@ -429,51 +401,32 @@ function courseRows(
 
 // ─── Overview ───
 
-export interface Metric {
-  value: number;
-  /** The previous period's value, or null for "all time". */
-  previous: number | null;
-}
-
 export function getInstructorOverview(
   instructorId: number,
   period: Period,
   now: Date
 ) {
-  const windows = resolveWindows(period, now, earliestPurchase(instructorId));
-  const revenue: Metric = {
-    value: revenueBetween(instructorId, windows.current),
-    previous: windows.previous ? revenueBetween(instructorId, windows.previous) : null,
-  };
+  const included = includedCourses(instructorId);
+  const revenueWindows = resolveWindows(period, now, earliestOf(PURCHASES, included));
   // "All time" for enrollments starts at the earliest enrollment, not purchase,
   // so free-course enrollments that predate any sale still count.
-  const enrollmentWindows = resolveWindows(period, now, earliestEnrollment(instructorId));
-  const newEnrollments: Metric = {
-    value: enrollmentsBetween(instructorId, enrollmentWindows.current),
-    previous: enrollmentWindows.previous
-      ? enrollmentsBetween(instructorId, enrollmentWindows.previous)
-      : null,
-  };
+  const enrollmentWindows = resolveWindows(period, now, earliestOf(ENROLLMENTS, included));
+  const activeWindows = rollingWindows(ACTIVE_STUDENTS_SPAN, now);
   const { completionRate, averageTimeToCompleteMs } = completionStats(instructorId);
-  const activeWindows = activeStudentWindows(now);
-  const activeStudents: Metric = {
-    value: activeStudentsBetween(instructorId, activeWindows.current),
-    previous: activeStudentsBetween(instructorId, activeWindows.previous),
-  };
   return {
     /** False when the instructor has no published or archived course yet. */
     hasCourses: hasIncludedCourses(instructorId),
-    revenue,
-    newEnrollments,
-    activeStudents,
+    revenue: metric(revenueWindows, (w) => revenueBetween(instructorId, w)),
+    newEnrollments: metric(enrollmentWindows, (w) => enrollmentsBetween(instructorId, w)),
+    activeStudents: metric(activeWindows, (w) => activeStudentsBetween(instructorId, w)),
     /** All time: completed enrollments ÷ all enrollments, or null with none. */
     completionRate,
     /** All time: mean of completedAt − enrolledAt in ms, or null with no completions. */
     averageTimeToCompleteMs,
-    revenueSeries: revenueSeries(instructorId, period.grouping, windows.current),
+    revenueSeries: revenueSeries(instructorId, period.grouping, revenueWindows.current),
     /** Per-course rows for the course table. */
     courses: courseRows(instructorId, {
-      revenue: windows.current,
+      revenue: revenueWindows.current,
       enrollments: enrollmentWindows.current,
       active: activeWindows.current,
     }),
@@ -495,15 +448,6 @@ function teamSeats(courseId: number) {
   return { sold: row?.sold ?? 0, redeemed: row?.redeemed ?? 0 };
 }
 
-function earliestCoursePurchase(courseId: number) {
-  const row = db
-    .select({ earliest: sql<string | null>`min(${purchases.createdAt})` })
-    .from(purchases)
-    .where(eq(purchases.courseId, courseId))
-    .get();
-  return row?.earliest ?? null;
-}
-
 export interface CountryRevenue {
   /** Buyer country code, or null when it wasn't recorded. */
   country: string | null;
@@ -521,13 +465,7 @@ function countryRevenue(courseId: number, window: Window): CountryRevenue[] {
       purchases: sql<number>`count(*)`,
     })
     .from(purchases)
-    .where(
-      and(
-        eq(purchases.courseId, courseId),
-        gte(purchases.createdAt, window.start),
-        lt(purchases.createdAt, window.end)
-      )
-    )
+    .where(and(eq(purchases.courseId, courseId), within(purchases.createdAt, window)))
     .groupBy(purchases.country)
     .orderBy(desc(revenue), asc(purchases.country))
     .all();
@@ -546,27 +484,27 @@ export interface QuizStat {
 /** Each of the course's quizzes in course order, judged on each user's best attempt. */
 function quizStats(courseId: number): QuizStat[] {
   // One row per user per quiz: did any of their attempts pass?
-  const best = db
+  const bestAttempts = db
     .select({
       quizId: quizAttempts.quizId,
-      passed: sql<number>`max(${quizAttempts.passed})`.as("best_passed"),
+      passed: sql<number>`max(${quizAttempts.passed})`.as("best_attempt_passed"),
     })
     .from(quizAttempts)
     .groupBy(quizAttempts.quizId, quizAttempts.userId)
-    .as("best");
+    .as("best_attempts");
 
   return db
     .select({
       quizId: quizzes.id,
       title: quizzes.title,
       lessonTitle: lessons.title,
-      attempted: sql<number>`count(${best.quizId})`,
-      passed: sql<number>`coalesce(sum(${best.passed}), 0)`,
+      attempted: sql<number>`count(${bestAttempts.quizId})`,
+      passed: sql<number>`coalesce(sum(${bestAttempts.passed}), 0)`,
     })
     .from(quizzes)
     .innerJoin(lessons, eq(quizzes.lessonId, lessons.id))
     .innerJoin(modules, eq(lessons.moduleId, modules.id))
-    .leftJoin(best, eq(best.quizId, quizzes.id))
+    .leftJoin(bestAttempts, eq(bestAttempts.quizId, quizzes.id))
     .where(eq(modules.courseId, courseId))
     .groupBy(quizzes.id)
     .orderBy(modules.position, lessons.position, quizzes.id)
@@ -664,7 +602,8 @@ export function getCourseAnalytics(
     .get();
   if (!course) return null;
 
-  const { current } = resolveWindows(period, now, earliestCoursePurchase(courseId));
+  const earliest = earliestOf(PURCHASES, eq(courses.id, course.id));
+  const { current } = resolveWindows(period, now, earliest);
   const revenueByCountry = countryRevenue(courseId, current);
 
   return {
