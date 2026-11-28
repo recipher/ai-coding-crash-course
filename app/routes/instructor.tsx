@@ -11,6 +11,9 @@ import { AlertTriangle, BookOpen, GraduationCap, Plus, Users } from "lucide-reac
 import { CourseImage } from "~/components/course-image";
 import { data, isRouteErrorResponse } from "react-router";
 import { CourseStatus, UserRole } from "~/db/schema";
+import { getInstructorOverview } from "~/services/analyticsService";
+import { readPeriod } from "~/lib/analytics-period";
+import { InstructorOverview } from "~/components/instructor-overview";
 
 export function meta() {
   return [
@@ -56,7 +59,10 @@ export async function loader({ request }: Route.LoaderArgs) {
     };
   });
 
-  return { courses: coursesWithStats };
+  const period = readPeriod(new URL(request.url).searchParams.get("period"));
+  const overview = getInstructorOverview(currentUserId, period, new Date());
+
+  return { courses: coursesWithStats, period, overview };
 }
 
 function statusBadge(status: string) {
@@ -121,7 +127,7 @@ export function HydrateFallback() {
 export default function InstructorDashboard({
   loaderData,
 }: Route.ComponentProps) {
-  const { courses } = loaderData;
+  const { courses, period, overview } = loaderData;
 
   return (
     <div className="mx-auto max-w-7xl p-6 lg:p-8">
@@ -148,6 +154,8 @@ export default function InstructorDashboard({
           </Button>
         </Link>
       </div>
+
+      <InstructorOverview overview={overview} period={period} />
 
       {courses.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-16 text-center">
