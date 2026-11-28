@@ -8,8 +8,9 @@ import {
   ChartTooltipContent,
   type ChartConfig,
 } from "~/components/ui/chart";
-import { PERIODS, type Grouping, type Period } from "~/lib/analytics-period";
-import { cn, formatCurrency } from "~/lib/utils";
+import { PeriodPicker } from "~/components/period-picker";
+import type { Grouping, Period } from "~/lib/analytics-period";
+import { cn, formatCurrency, formatPercent } from "~/lib/utils";
 // Type-only: erased at build time, so the service (and ~/db) never reach the client.
 import type { Metric, getInstructorOverview } from "~/services/analyticsService";
 
@@ -34,30 +35,6 @@ function formatBucket(start: string, grouping: Grouping) {
   return grouping === "month"
     ? date.toLocaleDateString("en-US", { month: "short", year: "numeric", timeZone: "UTC" })
     : date.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-}
-
-export function PeriodPicker({ period }: { period: Period }) {
-  return (
-    <div className="inline-flex flex-wrap gap-1 rounded-lg bg-muted p-1">
-      {PERIODS.map((p) => (
-        <Link
-          key={p.key}
-          to={`?period=${p.key}`}
-          preventScrollReset
-          replace
-          className={cn(
-            "rounded-md px-3 py-1 text-sm font-medium transition-colors",
-            p.key === period.key
-              ? "bg-background text-foreground shadow-sm"
-              : "text-muted-foreground hover:text-foreground"
-          )}
-          aria-current={p.key === period.key ? "page" : undefined}
-        >
-          {p.label}
-        </Link>
-      ))}
-    </div>
-  );
 }
 
 function Comparison({
@@ -104,9 +81,6 @@ function SummaryCard({
     </Card>
   );
 }
-
-const formatRate = (rate: number | null) =>
-  rate === null ? "—" : `${Math.round(rate * 100)}%`;
 
 const headerCell =
   "px-4 py-3 text-xs font-medium uppercase tracking-wider text-muted-foreground";
@@ -160,7 +134,7 @@ function CourseTable({
                     {formatCount(row.newEnrollments)}
                   </td>
                   <td className="px-4 py-3 text-right tabular-nums">
-                    {formatRate(row.completionRate)}
+                    {formatPercent(row.completionRate)}
                   </td>
                   <td className="px-4 py-3 text-right tabular-nums">
                     {formatCount(row.activeStudents)}
@@ -226,7 +200,7 @@ export function InstructorOverview({
         </SummaryCard>
         <SummaryCard
           title="Completion rate (all time)"
-          value={formatRate(overview.completionRate)}
+          value={formatPercent(overview.completionRate)}
         >
           <Note>Of all enrollments in your courses</Note>
         </SummaryCard>

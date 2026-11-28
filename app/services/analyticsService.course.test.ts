@@ -11,7 +11,8 @@ vi.mock("~/db", () => ({
 }));
 
 import * as schema from "~/db/schema";
-import { getCourseAnalytics, readPeriod } from "./analyticsService";
+import { readPeriod } from "~/lib/analytics-period";
+import { getCourseAnalytics, getInstructorOverview } from "./analyticsService";
 import { redeemCoupon } from "./couponService";
 import { createTeamPurchase } from "./purchaseService";
 
@@ -252,11 +253,11 @@ describe("getCourseAnalytics", () => {
     }
 
     it("groups the period's purchases by buyer country, largest first, respecting period boundaries", () => {
-      purchase(base.course.id, 1000, "US", "2026-10-30T00:00:00.000Z"); // first instant of 30d
+      purchase(base.course.id, 1000, "US", "2026-10-29T12:00:00.000Z"); // first instant of 30d
       purchase(base.course.id, 2000, "US", "2026-11-28T12:00:00.000Z"); // exactly now
       purchase(base.course.id, 4000, "IN", "2026-11-10T00:00:00.000Z");
       purchase(base.course.id, 500, "BR", "2026-11-11T00:00:00.000Z");
-      purchase(base.course.id, 9000, "US", "2026-10-29T23:59:59.999Z"); // day before
+      purchase(base.course.id, 9000, "US", "2026-10-29T11:59:59.999Z"); // just before
       purchase(base.course.id, 9000, "IN", "2026-11-28T12:00:00.001Z"); // after now
       const otherCourse = insertCourse(base.instructor.id, schema.CourseStatus.Published);
       purchase(otherCourse.id, 7000, "DE", "2026-11-12T00:00:00.000Z");
@@ -289,6 +290,28 @@ describe("getCourseAnalytics", () => {
         { country: null, revenue: 300, purchases: 1 },
       ]);
       expect(analytics.revenue).toBe(20300);
+    });
+
+    it("totals the same as the course's revenue in the overview for each period", () => {
+      purchase(base.course.id, 1000, "US", "2026-11-27T00:00:00.000Z");
+      purchase(base.course.id, 2000, "IN", "2026-11-01T00:00:00.000Z");
+      purchase(base.course.id, 4000, "BR", "2026-09-15T00:00:00.000Z");
+      purchase(base.course.id, 8000, "GB", "2026-03-01T00:00:00.000Z");
+      purchase(base.course.id, 16000, "US", "2023-01-01T00:00:00.000Z");
+      const otherCourse = insertCourse(base.instructor.id, schema.CourseStatus.Published);
+      purchase(otherCourse.id, 32000, "DE", "2026-11-27T00:00:00.000Z");
+
+      const expected = { "7d": 1000, "30d": 3000, "90d": 7000, "12m": 15000, all: 31000 };
+      for (const [key, total] of Object.entries(expected)) {
+        const period = readPeriod(key);
+        const analytics = getCourseAnalytics(base.instructor.id, base.course.id, period, NOW)!;
+        const overviewRow = getInstructorOverview(base.instructor.id, period, NOW).courses.find(
+          (row) => row.courseId === base.course.id
+        )!;
+
+        expect(analytics.revenue).toBe(total);
+        expect(overviewRow.revenue).toBe(total);
+      }
     });
 
     it("covers everything up to now for all time", () => {

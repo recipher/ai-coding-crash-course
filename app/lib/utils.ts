@@ -29,6 +29,11 @@ export function formatCurrency(cents: number): string {
   return currencyFormatter.format(cents / 100);
 }
 
+/** A 0–1 fraction as a whole-number percentage ("67%"), or "—" when there is none. */
+export function formatPercent(fraction: number | null): string {
+  return fraction === null ? "—" : `${Math.round(fraction * 100)}%`;
+}
+
 /** Whole days between an ISO timestamp and now. Negative values clamp to 0. */
 export function daysSince(iso: string): number {
   const elapsed = Date.now() - new Date(iso).getTime();
