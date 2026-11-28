@@ -25,8 +25,12 @@ const db = drizzle(sqlite, { schema });
 
 // ─── Helpers ───
 
+// One clock reading for the whole seed, so dates that should coincide (such as
+// an enrollment's completedAt and its final lesson completion) are identical.
+const now = new Date();
+
 function daysAgo(n: number): string {
-  const d = new Date();
+  const d = new Date(now);
   d.setDate(d.getDate() - n);
   return d.toISOString();
 }
@@ -1379,6 +1383,10 @@ You've completed the Building REST APIs course. You now have the skills to build
   console.log("Created 3 quizzes with questions and options.");
 
   // ─── Enrollments ───
+  // James finishes lesson i of course 1 this many days ago. His enrollment's
+  // completedAt and his lesson progress both derive from it, so they agree.
+  const jamesLessonDaysAgo = (i: number) => 45 - i;
+
   // Varied enrollment patterns:
   // - Emma: enrolled in both courses (nearly complete in course 1, mid-way in course 2)
   // - James: enrolled in course 1 only (completed)
@@ -1394,7 +1402,7 @@ You've completed the Building REST APIs course. You now have the skills to build
         userId: students[1].id,
         courseId: course1.id,
         enrolledAt: daysAgo(45),
-        completedAt: daysAgo(10),
+        completedAt: daysAgo(jamesLessonDaysAgo(course1LessonIds.length - 1)),
       },
       { userId: students[2].id, courseId: course1.id, enrolledAt: daysAgo(35) },
       { userId: students[2].id, courseId: course2.id, enrolledAt: daysAgo(30) },
@@ -1631,7 +1639,7 @@ You've completed the Building REST APIs course. You now have the skills to build
 
   // James (students[1]) — completed all of course 1
   for (let i = 0; i < course1LessonIds.length; i++) {
-    markComplete(students[1].id, course1LessonIds[i], 45 - i);
+    markComplete(students[1].id, course1LessonIds[i], jamesLessonDaysAgo(i));
   }
 
   // Olivia (students[2]) — just started course 1 (3 lessons done)
