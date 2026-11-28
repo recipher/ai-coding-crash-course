@@ -548,3 +548,352 @@ describe("getInstructorOverview", () => {
 function sumSeries(series: { revenue: number }[]) {
   return series.reduce((total, bucket) => total + bucket.revenue, 0);
 }
+
+// ─── Course Analytics ───
+// Imported here rather than at the top so this block stays self-contained;
+// ES imports are hoisted, so it still loads after the `~/db` mock.
+import { getCourseAnalytics } from "./analyticsService";
+import type { Period } from "~/lib/analytics-period";
+
+describe("getCourseAnalytics", () => {
+  let emailCounter = 0;
+
+  function addUser(role = schema.UserRole.Student) {
+    emailCounter += 1;
+    return testDb
+      .insert(schema.users)
+      .values({
+        name: `User ${emailCounter}`,
+        email: `analytics-user-${emailCounter}@example.com`,
+        role,
+      })
+      .returning()
+      .get();
+  }
+
+  function analyticsFor(courseId: number, period: Period = "30d") {
+    const result = getCourseAnalytics(base.instructor.id, courseId, period, NOW);
+    if (!result) throw new Error("expected analytics for an owned course");
+    return result;
+  }
+
+  function addModule(courseId: number, title: string, position: number) {
+    return testDb
+      .insert(schema.modules)
+      .values({ courseId, title, position })
+      .returning()
+      .get();
+  }
+
+  function addLesson(moduleId: number, title: string, position: number) {
+    return testDb
+      .insert(schema.lessons)
+      .values({ moduleId, title, position })
+      .returning()
+      .get();
+  }
+
+  function enroll(userId: number, courseId: number) {
+    testDb.insert(schema.enrollments).values({ userId, courseId }).run();
+  }
+
+  function setProgress(
+    userId: number,
+    lessonId: number,
+    status = schema.LessonProgressStatus.Completed
+  ) {
+    testDb
+      .insert(schema.lessonProgress)
+      .values({ userId, lessonId, status })
+      .run();
+  }
+
+  beforeEach(() => {
+    testDb = createTestDb();
+    base = seedBaseData(testDb);
+  });
+
+  describe("lesson funnel", () => {
+    it("orders lessons by module then lesson position, grouped by module", () => {
+      const second = addModule(base.course.id, "Second module", 2);
+      const first = addModule(base.course.id, "First module", 1);
+      addLesson(second.id, "2b", 2);
+      addLesson(first.id, "1b", 2);
+      addLesson(second.id, "2a", 1);
+      addLesson(first.id, "1a", 1);
+
+      const { funnel } = analyticsFor(base.course.id);
+
+      expect(
+        funnel.modules.map((m) => [m.title, m.lessons.map((l) => l.title)])
+      ).toEqual([
+        ["First module", ["1a", "1b"]],
+        ["Second module", ["2a", "2b"]],
+      ]);
+    });
+
+    it("counts completions among enrolled students only", () => {
+      const mod = addModule(base.course.id, "Module", 1);
+      const intro = addLesson(mod.id, "Intro", 1);
+      const outro = addLesson(mod.id, "Outro", 2);
+      const students = [addUser(), addUser(), addUser(), addUser()];
+      for (const s of students) enroll(s.id, base.course.id);
+      setProgress(students[0].id, intro.id);
+      setProgress(students[1].id, intro.id);
+      setProgress(students[2].id, intro.id);
+      setProgress(students[0].id, outro.id);
+      setProgress(
+        students[1].id,
+        outro.id,
+        schema.LessonProgressStatus.InProgress
+      );
+      // Completed the lesson but isn't enrolled, so doesn't count.
+      setProgress(base.user.id, outro.id);
+
+      const { funnel } = analyticsFor(base.course.id);
+
+      expect(funnel.enrolledCount).toBe(4);
+      expect(
+        funnel.modules[0].lessons.map((l) => [
+          l.title,
+          l.completedCount,
+          l.completionRate,
+        ])
+      ).toEqual([
+        ["Intro", 3, 0.75],
+        ["Outro", 1, 0.25],
+      ]);
+    });
+
+    it("doesn't count unredeemed team seats as enrolled students", () => {
+      const mod = addModule(base.course.id, "Module", 1);
+      addLesson(mod.id, "Intro", 1);
+      createTeamPurchase(base.user.id, base.course.id, 15000, "US", 5);
+
+      const { funnel } = analyticsFor(base.course.id);
+
+      expect(funnel.enrolledCount).toBe(0);
+      expect(funnel.modules[0].lessons[0].completionRate).toBeNull();
+    });
+  });
+
+  describe("quiz pass rates", () => {
+    function addQuiz(lessonId: number, title: string) {
+      return testDb
+        .insert(schema.quizzes)
+        .values({ lessonId, title, passingScore: 0.7 })
+        .returning()
+        .get();
+    }
+
+    function addAttempt(
+      userId: number,
+      quizId: number,
+      score: number,
+      attemptedAt: string
+    ) {
+      testDb
+        .insert(schema.quizAttempts)
+        .values({ userId, quizId, score, passed: score >= 0.7, attemptedAt })
+        .run();
+    }
+
+    it("uses each student's best attempt, so a fail then a pass counts once as a pass", () => {
+      const mod = addModule(base.course.id, "Module", 1);
+      const quiz = addQuiz(addLesson(mod.id, "Lesson", 1).id, "Quiz");
+      const [retrier, failer, passer] = [addUser(), addUser(), addUser()];
+      for (const s of [retrier, failer, passer]) enroll(s.id, base.course.id);
+      addAttempt(retrier.id, quiz.id, 0.4, "2026-06-01T09:00:00.000Z");
+      addAttempt(retrier.id, quiz.id, 0.9, "2026-06-02T09:00:00.000Z");
+      addAttempt(failer.id, quiz.id, 0.5, "2026-06-01T09:00:00.000Z");
+      addAttempt(failer.id, quiz.id, 0.6, "2026-06-02T09:00:00.000Z");
+      addAttempt(passer.id, quiz.id, 1, "2026-06-01T09:00:00.000Z");
+
+      const [result] = analyticsFor(base.course.id).quizzes;
+
+      expect(result).toMatchObject({
+        title: "Quiz",
+        attemptedCount: 3,
+        passedCount: 2,
+      });
+      expect(result.passRate).toBeCloseTo(2 / 3);
+    });
+
+    it("lists only the course's quizzes, in course order", () => {
+      const second = addModule(base.course.id, "Second", 2);
+      const first = addModule(base.course.id, "First", 1);
+      addQuiz(addLesson(second.id, "Lesson 2a", 1).id, "Quiz C");
+      addQuiz(addLesson(first.id, "Lesson 1b", 2).id, "Quiz B");
+      addQuiz(addLesson(first.id, "Lesson 1a", 1).id, "Quiz A");
+      const otherCourse = addCourse();
+      const otherModule = addModule(otherCourse.id, "Elsewhere", 1);
+      addQuiz(addLesson(otherModule.id, "Other lesson", 1).id, "Other quiz");
+
+      const { quizzes } = analyticsFor(base.course.id);
+
+      expect(quizzes.map((q) => q.title)).toEqual([
+        "Quiz A",
+        "Quiz B",
+        "Quiz C",
+      ]);
+    });
+
+    it("reports a quiz with no attempts as not yet attempted rather than 0%", () => {
+      const mod = addModule(base.course.id, "Module", 1);
+      addQuiz(addLesson(mod.id, "Lesson", 1).id, "Quiz");
+
+      const [result] = analyticsFor(base.course.id).quizzes;
+
+      expect(result).toMatchObject({
+        attemptedCount: 0,
+        passedCount: 0,
+        passRate: null,
+      });
+    });
+
+    it("ignores attempts by people who aren't enrolled", () => {
+      const mod = addModule(base.course.id, "Module", 1);
+      const quiz = addQuiz(addLesson(mod.id, "Lesson", 1).id, "Quiz");
+      addAttempt(base.instructor.id, quiz.id, 1, "2026-06-01T09:00:00.000Z");
+
+      const [result] = analyticsFor(base.course.id).quizzes;
+
+      expect(result.attemptedCount).toBe(0);
+    });
+  });
+
+  describe("revenue by country", () => {
+    function addSale(
+      courseId: number,
+      amountPaid: number,
+      country: string | null,
+      createdAt: string
+    ) {
+      testDb
+        .insert(schema.purchases)
+        .values({ userId: base.user.id, courseId, amountPaid, country, createdAt })
+        .run();
+    }
+
+    // With NOW on 15 June, "7d" covers [9 June 00:00, 16 June 00:00) UTC.
+    it("groups the period's purchases by buyer country, respecting the window edges", () => {
+      addSale(base.course.id, 1000, "US", "2026-06-08T23:59:59.999Z"); // before
+      addSale(base.course.id, 2000, "US", "2026-06-09T00:00:00.000Z"); // first instant
+      addSale(base.course.id, 3000, "GB", "2026-06-12T10:00:00.000Z");
+      addSale(base.course.id, 4000, "US", "2026-06-15T23:59:59.999Z"); // last instant
+      addSale(base.course.id, 5000, "GB", "2026-06-16T00:00:00.000Z"); // after
+      addSale(base.course.id, 500, null, "2026-06-10T10:00:00.000Z");
+
+      const { revenue } = analyticsFor(base.course.id, "7d");
+
+      expect(revenue.byCountry).toEqual([
+        { country: "US", revenue: 6000, purchaseCount: 2 },
+        { country: "GB", revenue: 3000, purchaseCount: 1 },
+        { country: null, revenue: 500, purchaseCount: 1 },
+      ]);
+      expect(revenue.total).toBe(9500);
+    });
+
+    it("totals the course's revenue for the period, excluding other courses", () => {
+      // Same instructor, also published: its sales are not this course's.
+      const sibling = addCourse();
+      addSale(base.course.id, 2500, "US", "2026-06-01T10:00:00.000Z");
+      addSale(base.course.id, 1500, "DE", "2026-05-20T10:00:00.000Z");
+      addSale(base.course.id, 7000, "DE", "2026-04-20T10:00:00.000Z"); // before
+      addSale(sibling.id, 9000, "US", "2026-06-01T10:00:00.000Z");
+
+      const { revenue } = analyticsFor(base.course.id, "30d");
+
+      expect(revenue.total).toBe(4000);
+    });
+
+    it("counts a team purchase once at its full amount", () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-06-10T09:00:00.000Z"));
+      createTeamPurchase(base.user.id, base.course.id, 15000, "FR", 3);
+      vi.useRealTimers();
+
+      const { revenue } = analyticsFor(base.course.id, "7d");
+
+      expect(revenue.byCountry).toEqual([
+        { country: "FR", revenue: 15000, purchaseCount: 1 },
+      ]);
+    });
+
+    it("covers every sale for all time", () => {
+      addSale(base.course.id, 1000, "US", "2024-01-05T10:00:00.000Z");
+      addSale(base.course.id, 2000, "US", "2026-06-15T10:00:00.000Z");
+
+      expect(analyticsFor(base.course.id, "all").revenue.total).toBe(3000);
+    });
+
+    it("is empty when there are no sales in the period", () => {
+      addSale(base.course.id, 1000, "US", "2026-01-05T10:00:00.000Z");
+
+      const { revenue } = analyticsFor(base.course.id, "7d");
+
+      expect(revenue).toEqual({ total: 0, byCountry: [] });
+    });
+  });
+
+  describe("team seats", () => {
+    it("counts the course's team-purchase coupons and how many were redeemed", () => {
+      const buyer = addUser();
+      const { coupons } = createTeamPurchase(
+        buyer.id,
+        base.course.id,
+        15000,
+        "US",
+        3
+      );
+      createTeamPurchase(base.user.id, base.course.id, 10000, "US", 2);
+      const otherCourse = addCourse();
+      createTeamPurchase(buyer.id, otherCourse.id, 50000, "US", 10);
+      redeemCoupon(coupons[0].code, addUser().id, "US");
+      redeemCoupon(coupons[1].code, addUser().id, "US");
+
+      expect(analyticsFor(base.course.id).seats).toEqual({
+        sold: 5,
+        redeemed: 2,
+      });
+    });
+
+    it("is zero when there are no team purchases", () => {
+      expect(analyticsFor(base.course.id).seats).toEqual({
+        sold: 0,
+        redeemed: 0,
+      });
+    });
+  });
+
+  describe("access", () => {
+    it("returns null for a course the instructor doesn't own", () => {
+      const other = addUser(schema.UserRole.Instructor);
+
+      expect(
+        getCourseAnalytics(other.id, base.course.id, "30d", NOW)
+      ).toBeNull();
+    });
+
+    it("returns null for a draft course, even to its owner", () => {
+      const draft = addCourse({ status: schema.CourseStatus.Draft });
+
+      expect(
+        getCourseAnalytics(base.instructor.id, draft.id, "30d", NOW)
+      ).toBeNull();
+    });
+
+    it("returns null for a course that doesn't exist", () => {
+      expect(
+        getCourseAnalytics(base.instructor.id, 99_999, "30d", NOW)
+      ).toBeNull();
+    });
+
+    it("reports on the owner's published and archived courses", () => {
+      const archived = addCourse({ status: schema.CourseStatus.Archived });
+
+      expect(analyticsFor(base.course.id).course.id).toBe(base.course.id);
+      expect(analyticsFor(archived.id).course.id).toBe(archived.id);
+    });
+  });
+});
