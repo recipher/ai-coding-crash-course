@@ -105,6 +105,76 @@ function SummaryCard({
   );
 }
 
+const formatRate = (rate: number | null) =>
+  rate === null ? "—" : `${Math.round(rate * 100)}%`;
+
+const headerCell =
+  "px-4 py-3 text-xs font-medium uppercase tracking-wider text-muted-foreground";
+
+function CourseTable({
+  rows,
+  period,
+}: {
+  rows: InstructorOverviewData["courses"];
+  period: Period;
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Courses</CardTitle>
+        <CardDescription>
+          Revenue and enrollments for {period.label.toLowerCase()}; completion is all time,
+          active students the last 7 days
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="p-0">
+        <div className="overflow-x-auto">
+          <table className="w-full">
+            <thead>
+              <tr className="border-b border-border bg-muted/50">
+                <th className={cn(headerCell, "text-left")}>Course</th>
+                <th className={cn(headerCell, "text-right")}>Revenue</th>
+                <th className={cn(headerCell, "text-right")}>New enrollments</th>
+                <th className={cn(headerCell, "text-right")}>Completion (all time)</th>
+                <th className={cn(headerCell, "text-right")}>Active (7 days)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.courseId} className="border-b border-border last:border-0">
+                  <td className="px-4 py-3">
+                    <Link
+                      to={`/instructor/${row.courseId}/analytics?period=${period.key}`}
+                      className="font-medium hover:underline"
+                    >
+                      {row.title}
+                    </Link>
+                    {row.status === "archived" && (
+                      <span className="ml-2 text-xs text-muted-foreground">Archived</span>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 text-right tabular-nums">
+                    {formatCurrency(row.revenue)}
+                  </td>
+                  <td className="px-4 py-3 text-right tabular-nums">
+                    {formatCount(row.newEnrollments)}
+                  </td>
+                  <td className="px-4 py-3 text-right tabular-nums">
+                    {formatRate(row.completionRate)}
+                  </td>
+                  <td className="px-4 py-3 text-right tabular-nums">
+                    {formatCount(row.activeStudents)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 const Note = ({ children }: { children: React.ReactNode }) => (
   <p className="mt-1 text-xs text-muted-foreground">{children}</p>
 );
@@ -156,11 +226,7 @@ export function InstructorOverview({
         </SummaryCard>
         <SummaryCard
           title="Completion rate (all time)"
-          value={
-            overview.completionRate === null
-              ? "—"
-              : `${Math.round(overview.completionRate * 100)}%`
-          }
+          value={formatRate(overview.completionRate)}
         >
           <Note>Of all enrollments in your courses</Note>
         </SummaryCard>
@@ -214,6 +280,8 @@ export function InstructorOverview({
           </ChartContainer>
         </CardContent>
       </Card>
+
+      <CourseTable rows={overview.courses} period={period} />
     </section>
   );
 }

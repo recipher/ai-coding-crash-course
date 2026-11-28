@@ -501,6 +501,111 @@ describe("analyticsService", () => {
     });
   });
 
+  describe("getInstructorOverview course rows", () => {
+    it("lists each published and archived course, and leaves out drafts and other instructors' courses", () => {
+      const other = insertInstructor("other@example.com");
+      insertCourse(other.id, schema.CourseStatus.Published);
+      insertCourse(base.instructor.id, schema.CourseStatus.Draft);
+      const archived = insertCourse(base.instructor.id, schema.CourseStatus.Archived);
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("30d"), NOW);
+
+      expect(overview.courses.map((row) => [row.courseId, row.title, row.status])).toEqual([
+        [archived.id, archived.title, schema.CourseStatus.Archived],
+        [base.course.id, "Test Course", schema.CourseStatus.Published],
+      ]);
+    });
+
+    it("gives each course its own revenue for the period, and $0 for a free course", () => {
+      const second = insertCourse(base.instructor.id, schema.CourseStatus.Published);
+      const free = insertCourse(base.instructor.id, schema.CourseStatus.Published, 0);
+      insertPurchase(base.course.id, 1000, "2026-10-30T00:00:00.000Z"); // first instant of 30d
+      insertPurchase(base.course.id, 2500, "2026-11-28T12:00:00.000Z"); // exactly now
+      insertPurchase(base.course.id, 9999, "2026-10-29T23:59:59.999Z"); // previous period
+      insertPurchase(second.id, 700, "2026-11-15T00:00:00.000Z");
+      enroll(free.id, "2026-11-15T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("30d"), NOW);
+      const revenue = Object.fromEntries(overview.courses.map((row) => [row.courseId, row.revenue]));
+
+      expect(revenue).toEqual({ [base.course.id]: 3500, [second.id]: 700, [free.id]: 0 });
+      expect(overview.revenue.value).toBe(4200);
+    });
+
+    it("gives each course its own new enrollments for the period", () => {
+      const second = insertCourse(base.instructor.id, schema.CourseStatus.Archived);
+      enroll(base.course.id, "2026-10-30T00:00:00.000Z"); // first instant of 30d
+      enroll(base.course.id, "2026-11-28T12:00:00.000Z"); // exactly now
+      enroll(base.course.id, "2026-10-29T23:59:59.999Z"); // previous period
+      enroll(second.id, "2026-11-01T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("30d"), NOW);
+      const enrolled = Object.fromEntries(
+        overview.courses.map((row) => [row.courseId, row.newEnrollments])
+      );
+
+      expect(enrolled).toEqual({ [base.course.id]: 2, [second.id]: 1 });
+      expect(overview.newEnrollments.value).toBe(3);
+    });
+
+    it("counts all-time enrollments from the earliest enrollment, even before any sale", () => {
+      insertPurchase(base.course.id, 1000, "2026-06-01T00:00:00.000Z");
+      enroll(base.course.id, "2024-03-01T00:00:00.000Z");
+      enroll(base.course.id, "2026-11-01T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("all"), NOW);
+
+      expect(overview.courses[0].newEnrollments).toBe(2);
+      expect(overview.courses[0].revenue).toBe(1000);
+    });
+
+    it("gives each course its all-time completion rate, and none for a course with no enrollments", () => {
+      const second = insertCourse(base.instructor.id, schema.CourseStatus.Published);
+      const empty = insertCourse(base.instructor.id, schema.CourseStatus.Published);
+      enroll(base.course.id, "2020-01-01T00:00:00.000Z", "2020-01-02T00:00:00.000Z");
+      enroll(base.course.id, "2026-11-01T00:00:00.000Z", "2026-11-02T00:00:00.000Z");
+      enroll(base.course.id, "2026-11-01T00:00:00.000Z");
+      enroll(base.course.id, "2026-11-27T00:00:00.000Z");
+      enroll(second.id, "2026-11-01T00:00:00.000Z");
+
+      for (const key of ["7d", "all"]) {
+        const overview = getInstructorOverview(base.instructor.id, readPeriod(key), NOW);
+        const rates = Object.fromEntries(
+          overview.courses.map((row) => [row.courseId, row.completionRate])
+        );
+
+        expect(rates).toEqual({ [base.course.id]: 0.5, [second.id]: 0, [empty.id]: null });
+      }
+    });
+
+    it("gives each course its active students over the last 7 days, whatever the period", () => {
+      const second = insertCourse(base.instructor.id, schema.CourseStatus.Published);
+      const quiet = insertCourse(base.instructor.id, schema.CourseStatus.Published);
+      const lesson = insertLesson(base.course.id);
+      const otherLesson = insertLesson(base.course.id);
+      const secondLesson = insertLesson(second.id);
+      const both = insertStudent("both@example.com");
+      const watcher = insertStudent("watcher@example.com");
+      const stale = insertStudent("stale@example.com");
+      // `both` is active in both courses and counted once in each.
+      insertWatch(both.id, lesson.id, "2026-11-27T10:00:00.000Z");
+      insertLessonProgress(both.id, otherLesson.id, schema.LessonProgressStatus.Completed, "2026-11-26T10:00:00.000Z");
+      insertWatch(both.id, secondLesson.id, "2026-11-21T12:00:00.000Z"); // first instant of the 7 days
+      insertWatch(watcher.id, lesson.id, "2026-11-28T12:00:00.000Z"); // exactly now
+      insertWatch(stale.id, secondLesson.id, "2026-11-21T11:59:59.999Z"); // the 7 days before
+
+      for (const key of ["30d", "all"]) {
+        const overview = getInstructorOverview(base.instructor.id, readPeriod(key), NOW);
+        const active = Object.fromEntries(
+          overview.courses.map((row) => [row.courseId, row.activeStudents])
+        );
+
+        expect(active).toEqual({ [base.course.id]: 2, [second.id]: 1, [quiet.id]: 0 });
+        expect(overview.activeStudents.value).toBe(2);
+      }
+    });
+  });
+
   describe("getInstructorOverview with no data", () => {
     it("reports no included courses, and zeros, for an instructor with only drafts", () => {
       const newcomer = insertInstructor("new@example.com");

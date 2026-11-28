@@ -137,20 +137,35 @@ function hasIncludedCourses(instructorId: number) {
   return row !== undefined;
 }
 
+/** Purchases of included courses dated within `window`; join `courses` to use it. */
+function purchasesWithin(instructorId: number, window: Window) {
+  return and(
+    includedCourses(instructorId),
+    gte(purchases.createdAt, window.start),
+    lt(purchases.createdAt, window.end)
+  );
+}
+
 function revenueBetween(instructorId: number, window: Window) {
   const row = db
     .select({ total: sql<number>`coalesce(sum(${purchases.amountPaid}), 0)` })
     .from(purchases)
     .innerJoin(courses, eq(purchases.courseId, courses.id))
-    .where(
-      and(
-        includedCourses(instructorId),
-        gte(purchases.createdAt, window.start),
-        lt(purchases.createdAt, window.end)
-      )
-    )
+    .where(purchasesWithin(instructorId, window))
     .get();
   return row?.total ?? 0;
+}
+
+/** Revenue within `window` keyed by course id; courses without sales are absent. */
+function revenueByCourse(instructorId: number, window: Window) {
+  const rows = db
+    .select({ courseId: courses.id, total: sql<number>`sum(${purchases.amountPaid})` })
+    .from(purchases)
+    .innerJoin(courses, eq(purchases.courseId, courses.id))
+    .where(purchasesWithin(instructorId, window))
+    .groupBy(courses.id)
+    .all();
+  return new Map(rows.map((row) => [row.courseId, row.total]));
 }
 
 export interface SeriesBucket {
@@ -190,13 +205,7 @@ function revenueSeries(
     .select({ day, total: sql<number>`sum(${purchases.amountPaid})` })
     .from(purchases)
     .innerJoin(courses, eq(purchases.courseId, courses.id))
-    .where(
-      and(
-        includedCourses(instructorId),
-        gte(purchases.createdAt, window.start),
-        lt(purchases.createdAt, window.end)
-      )
-    )
+    .where(purchasesWithin(instructorId, window))
     .groupBy(day)
     .all();
 
@@ -225,20 +234,35 @@ function earliestPurchase(instructorId: number) {
 
 // ─── Enrollments ───
 
+/** Enrollments in included courses dated within `window`; join `courses` to use it. */
+function enrollmentsWithin(instructorId: number, window: Window) {
+  return and(
+    includedCourses(instructorId),
+    gte(enrollments.enrolledAt, window.start),
+    lt(enrollments.enrolledAt, window.end)
+  );
+}
+
 function enrollmentsBetween(instructorId: number, window: Window) {
   const row = db
     .select({ count: sql<number>`count(*)` })
     .from(enrollments)
     .innerJoin(courses, eq(enrollments.courseId, courses.id))
-    .where(
-      and(
-        includedCourses(instructorId),
-        gte(enrollments.enrolledAt, window.start),
-        lt(enrollments.enrolledAt, window.end)
-      )
-    )
+    .where(enrollmentsWithin(instructorId, window))
     .get();
   return row?.count ?? 0;
+}
+
+/** Enrollments within `window` keyed by course id; courses with none are absent. */
+function enrollmentsByCourse(instructorId: number, window: Window) {
+  const rows = db
+    .select({ courseId: courses.id, count: sql<number>`count(*)` })
+    .from(enrollments)
+    .innerJoin(courses, eq(enrollments.courseId, courses.id))
+    .where(enrollmentsWithin(instructorId, window))
+    .groupBy(courses.id)
+    .all();
+  return new Map(rows.map((row) => [row.courseId, row.count]));
 }
 
 function earliestEnrollment(instructorId: number) {
@@ -268,23 +292,43 @@ function completionStats(instructorId: number) {
     .innerJoin(courses, eq(enrollments.courseId, courses.id))
     .where(includedCourses(instructorId))
     .get();
-  const total = row?.total ?? 0;
   return {
-    completionRate: total === 0 ? null : (row?.completed ?? 0) / total,
+    completionRate: rateOf(row?.completed ?? 0, row?.total ?? 0),
     averageTimeToCompleteMs: row?.averageMs ?? null,
   };
+}
+
+/** Completed ÷ all enrollments, or null when there are no enrollments. */
+function rateOf(completed: number, total: number) {
+  return total === 0 ? null : completed / total;
+}
+
+/** All-time completion rate keyed by course id; courses with no enrollments are absent. */
+function completionRateByCourse(instructorId: number) {
+  const rows = db
+    .select({
+      courseId: courses.id,
+      total: sql<number>`count(*)`,
+      completed: sql<number>`count(${enrollments.completedAt})`,
+    })
+    .from(enrollments)
+    .innerJoin(courses, eq(enrollments.courseId, courses.id))
+    .where(includedCourses(instructorId))
+    .groupBy(courses.id)
+    .all();
+  return new Map(rows.map((row) => [row.courseId, rateOf(row.completed, row.total)]));
 }
 
 // ─── Active students ───
 
 /**
- * Distinct users who watched a video, or had a lesson marked complete, in the
- * instructor's included courses during `window`. The SQL union dedupes users
- * who did both.
+ * Distinct (course, user) pairs where the user watched a video, or had a lesson
+ * marked complete, in one of the instructor's included courses during `window`.
+ * The SQL union dedupes users who did both in the same course.
  */
-function activeStudentsBetween(instructorId: number, window: Window) {
+function activePairs(instructorId: number, window: Window) {
   const watched = db
-    .select({ userId: videoWatchEvents.userId })
+    .select({ courseId: courses.id, userId: videoWatchEvents.userId })
     .from(videoWatchEvents)
     .innerJoin(lessons, eq(videoWatchEvents.lessonId, lessons.id))
     .innerJoin(modules, eq(lessons.moduleId, modules.id))
@@ -297,7 +341,7 @@ function activeStudentsBetween(instructorId: number, window: Window) {
       )
     );
   const completed = db
-    .select({ userId: lessonProgress.userId })
+    .select({ courseId: courses.id, userId: lessonProgress.userId })
     .from(lessonProgress)
     .innerJoin(lessons, eq(lessonProgress.lessonId, lessons.id))
     .innerJoin(modules, eq(lessons.moduleId, modules.id))
@@ -310,7 +354,21 @@ function activeStudentsBetween(instructorId: number, window: Window) {
         lt(lessonProgress.completedAt, window.end)
       )
     );
-  return watched.union(completed).all().length;
+  return watched.union(completed).all();
+}
+
+/** Distinct active users across all the instructor's included courses. */
+function activeStudentsBetween(instructorId: number, window: Window) {
+  return new Set(activePairs(instructorId, window).map((pair) => pair.userId)).size;
+}
+
+/** Active users keyed by course id; a user active in two courses counts in each. */
+function activeStudentsByCourse(instructorId: number, window: Window) {
+  const counts = new Map<number, number>();
+  for (const { courseId } of activePairs(instructorId, window)) {
+    counts.set(courseId, (counts.get(courseId) ?? 0) + 1);
+  }
+  return counts;
 }
 
 /** The 7 days ending at `now` and the 7 before, regardless of the selected period. */
@@ -324,6 +382,49 @@ function activeStudentWindows(now: Date): { current: Window; previous: Window } 
       end: start,
     },
   };
+}
+
+// ─── Per-course rows ───
+
+export interface CourseRow {
+  courseId: number;
+  title: string;
+  status: CourseStatus;
+  /** Revenue in cents for the selected period. */
+  revenue: number;
+  /** Enrollments dated within the selected period. */
+  newEnrollments: number;
+  /** All time: completed ÷ all enrollments, or null with no enrollments. */
+  completionRate: number | null;
+  /** Distinct users active in the course during the 7 days ending at `now`. */
+  activeStudents: number;
+}
+
+/**
+ * One row per included course, ordered by title. Each figure uses the same
+ * definition and window as the matching overview card.
+ */
+function courseRows(
+  instructorId: number,
+  windows: { revenue: Window; enrollments: Window; active: Window }
+): CourseRow[] {
+  const revenue = revenueByCourse(instructorId, windows.revenue);
+  const enrolled = enrollmentsByCourse(instructorId, windows.enrollments);
+  const completion = completionRateByCourse(instructorId);
+  const active = activeStudentsByCourse(instructorId, windows.active);
+  return db
+    .select({ courseId: courses.id, title: courses.title, status: courses.status })
+    .from(courses)
+    .where(includedCourses(instructorId))
+    .orderBy(asc(courses.title), asc(courses.id))
+    .all()
+    .map((course) => ({
+      ...course,
+      revenue: revenue.get(course.courseId) ?? 0,
+      newEnrollments: enrolled.get(course.courseId) ?? 0,
+      completionRate: completion.get(course.courseId) ?? null,
+      activeStudents: active.get(course.courseId) ?? 0,
+    }));
 }
 
 // ─── Overview ───
@@ -370,6 +471,12 @@ export function getInstructorOverview(
     /** All time: mean of completedAt − enrolledAt in ms, or null with no completions. */
     averageTimeToCompleteMs,
     revenueSeries: revenueSeries(instructorId, period.grouping, windows.current),
+    /** Per-course rows for the course table. */
+    courses: courseRows(instructorId, {
+      revenue: windows.current,
+      enrollments: enrollmentWindows.current,
+      active: activeWindows.current,
+    }),
   };
 }
 
