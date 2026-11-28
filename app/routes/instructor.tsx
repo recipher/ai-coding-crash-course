@@ -165,6 +165,7 @@ export default function InstructorDashboard({
           activeStudents={overview.activeStudents}
           completionRate={overview.completionRate}
           averageTimeToCompleteMs={overview.averageTimeToCompleteMs}
+          courses={overview.courses}
         />
       ) : (
         <div className="mb-10 flex flex-col items-center justify-center rounded-lg border border-dashed py-10 text-center">

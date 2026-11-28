@@ -1,3 +1,4 @@
+import { Link } from "react-router";
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import { BarChart3, TrendingDown, TrendingUp } from "lucide-react";
 import {
@@ -34,6 +35,21 @@ export type InstructorOverviewProps = {
   /** Completed ÷ all enrollments, 0–1; null with no enrollments. */
   completionRate: number | null;
   averageTimeToCompleteMs: number | null;
+  courses: CourseRow[];
+};
+
+/** One course's figures, defined as the matching card's. */
+export type CourseRow = {
+  id: number;
+  title: string;
+  /** Cents, for the selected period. */
+  revenue: number;
+  /** For the selected period. */
+  newEnrollments: number;
+  /** All time; null with no enrollments. */
+  completionRate: number | null;
+  /** Last 7 days. */
+  activeStudents: number;
 };
 
 function formatCount(n: number) {
@@ -86,6 +102,7 @@ export function InstructorOverview({
   activeStudents,
   completionRate,
   averageTimeToCompleteMs,
+  courses,
 }: InstructorOverviewProps) {
   return (
     <section className="mb-10" aria-labelledby="overview-heading">
@@ -215,7 +232,68 @@ export function InstructorOverview({
           value={formatTimeToComplete(averageTimeToCompleteMs)}
         />
       </div>
+
+      <CourseTable period={period} courses={courses} />
     </section>
+  );
+}
+
+function CourseTable({
+  period,
+  courses,
+}: {
+  period: Period;
+  courses: CourseRow[];
+}) {
+  return (
+    <Card className="mt-6">
+      <CardHeader>
+        <CardTitle>By course</CardTitle>
+        <CardDescription>
+          Revenue and new enrollments: {PERIOD_LABELS[period].toLowerCase()} ·
+          completion rate: all time · active students: last 7 days
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="border-b border-border text-left text-xs uppercase tracking-wider text-muted-foreground">
+              <th className="py-2 font-medium">Course</th>
+              <th className="py-2 text-right font-medium">Revenue</th>
+              <th className="py-2 text-right font-medium">New enrollments</th>
+              <th className="py-2 text-right font-medium">Completion rate</th>
+              <th className="py-2 text-right font-medium">Active students</th>
+            </tr>
+          </thead>
+          <tbody>
+            {courses.map((course) => (
+              <tr key={course.id} className="border-b border-border last:border-0">
+                <td className="py-2">
+                  <Link
+                    to={`/instructor/${course.id}/analytics`}
+                    className="font-medium hover:text-primary hover:underline"
+                  >
+                    {course.title}
+                  </Link>
+                </td>
+                <td className="py-2 text-right tabular-nums">
+                  {formatCurrency(course.revenue)}
+                </td>
+                <td className="py-2 text-right tabular-nums">
+                  {formatCount(course.newEnrollments)}
+                </td>
+                <td className="py-2 text-right tabular-nums">
+                  {formatRate(course.completionRate)}
+                </td>
+                <td className="py-2 text-right tabular-nums">
+                  {formatCount(course.activeStudents)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </CardContent>
+    </Card>
   );
 }
 
