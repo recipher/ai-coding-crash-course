@@ -24,6 +24,7 @@ import {
   isLessonCompleted,
   getNextIncompleteLesson,
 } from "./progressService";
+import { enrollUser, findEnrollment } from "./enrollmentService";
 
 // Helper to create a module with lessons in the test db
 function createModuleWithLessons(
@@ -98,6 +99,56 @@ describe("progressService", () => {
       const progress = markLessonComplete(base.user.id, lessons[0].id);
 
       expect(progress.status).toBe(schema.LessonProgressStatus.Completed);
+    });
+  });
+
+  describe("markLessonComplete — course completion", () => {
+    it("sets the enrollment's completedAt when the final incomplete lesson is completed", () => {
+      const { lessons } = createModuleWithLessons(base.course.id, "Module 1", 1, 2);
+      enrollUser(base.user.id, base.course.id, false, false);
+      markLessonComplete(base.user.id, lessons[0].id);
+
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-05-01T12:00:00.000Z"));
+      try {
+        markLessonComplete(base.user.id, lessons[1].id);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      const enrollment = findEnrollment(base.user.id, base.course.id);
+      expect(enrollment?.completedAt).toBe("2026-05-01T12:00:00.000Z");
+    });
+
+    it("leaves completedAt null while other lessons are still incomplete", () => {
+      const { lessons } = createModuleWithLessons(base.course.id, "Module 1", 1, 2);
+      enrollUser(base.user.id, base.course.id, false, false);
+
+      markLessonComplete(base.user.id, lessons[0].id);
+
+      const enrollment = findEnrollment(base.user.id, base.course.id);
+      expect(enrollment?.completedAt).toBeNull();
+    });
+
+    it("never overwrites completedAt, even after lessons are added and completed", () => {
+      const { lessons } = createModuleWithLessons(base.course.id, "Module 1", 1, 1);
+      enrollUser(base.user.id, base.course.id, false, false);
+      markLessonComplete(base.user.id, lessons[0].id);
+      const firstCompletedAt = findEnrollment(base.user.id, base.course.id)?.completedAt;
+
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2099-01-01T00:00:00.000Z"));
+      try {
+        const { lessons: added } = createModuleWithLessons(base.course.id, "Module 2", 2, 1);
+        markLessonComplete(base.user.id, added[0].id);
+        markLessonComplete(base.user.id, lessons[0].id);
+      } finally {
+        vi.useRealTimers();
+      }
+
+      const enrollment = findEnrollment(base.user.id, base.course.id);
+      expect(firstCompletedAt).not.toBeNull();
+      expect(enrollment?.completedAt).toBe(firstCompletedAt);
     });
   });
 

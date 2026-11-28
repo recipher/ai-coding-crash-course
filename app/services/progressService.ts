@@ -1,4 +1,4 @@
-import { eq, and, or, sql, desc } from "drizzle-orm";
+import { eq, and, or, sql, desc, isNull } from "drizzle-orm";
 import { db } from "~/db";
 import {
   lessonProgress,
@@ -56,6 +56,12 @@ export function getLessonProgressForCourse(userId: number, courseId: number) {
 }
 
 export function markLessonComplete(userId: number, lessonId: number) {
+  const progress = upsertCompletedLessonProgress(userId, lessonId);
+  markEnrollmentCompleteIfCourseFinished(userId, lessonId);
+  return progress;
+}
+
+function upsertCompletedLessonProgress(userId: number, lessonId: number) {
   const existing = getLessonProgress(userId, lessonId);
 
   if (existing) {
@@ -80,6 +86,38 @@ export function markLessonComplete(userId: number, lessonId: number) {
     })
     .returning()
     .get();
+}
+
+// Completion means "has ever completed the course": completedAt is only ever
+// set when null, so lessons added later never clear or move it.
+function markEnrollmentCompleteIfCourseFinished(
+  userId: number,
+  lessonId: number
+) {
+  const lessonCourse = db
+    .select({ courseId: modules.courseId })
+    .from(lessons)
+    .innerJoin(modules, eq(lessons.moduleId, modules.id))
+    .where(eq(lessons.id, lessonId))
+    .get();
+
+  if (!lessonCourse) return;
+
+  const { courseId } = lessonCourse;
+  const totalLessons = getTotalLessonCount(courseId);
+  if (totalLessons === 0) return;
+  if (getCompletedLessonCount(userId, courseId) < totalLessons) return;
+
+  db.update(enrollments)
+    .set({ completedAt: new Date().toISOString() })
+    .where(
+      and(
+        eq(enrollments.userId, userId),
+        eq(enrollments.courseId, courseId),
+        isNull(enrollments.completedAt)
+      )
+    )
+    .run();
 }
 
 export function markLessonInProgress(userId: number, lessonId: number) {
