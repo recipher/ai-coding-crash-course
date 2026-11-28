@@ -1842,18 +1842,15 @@ Accessible interfaces are better interfaces — for everyone. This course teache
 
   // ─── Lesson Progress ───
 
-  // Helper to mark lessons as complete
-  function markComplete(
-    userId: number,
-    lessonId: number,
-    daysAgoCompleted: number
-  ) {
+  // Progress and watch helpers take a timestamp, so the hand-written students
+  // below (whole days ago) and the generated cohort (minutes ago) share them.
+  function markComplete(userId: number, lessonId: number, completedAt: string) {
     db.insert(schema.lessonProgress)
       .values({
         userId,
         lessonId,
         status: LessonProgressStatus.Completed,
-        completedAt: daysAgo(daysAgoCompleted),
+        completedAt,
       })
       .run();
   }
@@ -1870,13 +1867,13 @@ Accessible interfaces are better interfaces — for everyone. This course teache
 
   // Emma (students[0]) — nearly complete in course 1 (17 of 19 lessons done)
   for (let i = 0; i < 17; i++) {
-    markComplete(students[0].id, course1LessonIds[i], 50 - i);
+    markComplete(students[0].id, course1LessonIds[i], daysAgo(50 - i));
   }
   markInProgress(students[0].id, course1LessonIds[17]);
 
   // Emma — mid-way through course 2 (10 of 20 lessons done)
   for (let i = 0; i < 10; i++) {
-    markComplete(students[0].id, course2LessonIds[i], 40 - i);
+    markComplete(students[0].id, course2LessonIds[i], daysAgo(40 - i));
   }
   markInProgress(students[0].id, course2LessonIds[10]);
 
@@ -1885,28 +1882,28 @@ Accessible interfaces are better interfaces — for everyone. This course teache
     markComplete(
       students[1].id,
       course1LessonIds[i],
-      jamesFirstLessonDaysAgo - i
+      daysAgo(jamesFirstLessonDaysAgo - i)
     );
   }
 
   // Olivia (students[2]) — just started course 1 (3 lessons done)
   for (let i = 0; i < 3; i++) {
-    markComplete(students[2].id, course1LessonIds[i], 30 - i);
+    markComplete(students[2].id, course1LessonIds[i], daysAgo(30 - i));
   }
   markInProgress(students[2].id, course1LessonIds[3]);
 
   // Olivia — mid-way through course 2 (8 lessons done)
   for (let i = 0; i < 8; i++) {
-    markComplete(students[2].id, course2LessonIds[i], 28 - i);
+    markComplete(students[2].id, course2LessonIds[i], daysAgo(28 - i));
   }
 
   // Liam (students[3]) — just started course 2, abandoned (2 lessons done)
   for (let i = 0; i < 2; i++) {
-    markComplete(students[3].id, course2LessonIds[i], 22 - i);
+    markComplete(students[3].id, course2LessonIds[i], daysAgo(22 - i));
   }
 
   // Sophia (students[4]) — barely started course 1 (1 lesson done)
-  markComplete(students[4].id, course1LessonIds[0], 12);
+  markComplete(students[4].id, course1LessonIds[0], daysAgo(12));
   markInProgress(students[4].id, course1LessonIds[1]);
 
   console.log("Created lesson progress records.");
@@ -1993,7 +1990,7 @@ Accessible interfaces are better interfaces — for everyone. This course teache
     lessonId: number,
     eventType: string,
     positionSeconds: number,
-    eventDaysAgo: number
+    createdAt: string
   ) {
     db.insert(schema.videoWatchEvents)
       .values({
@@ -2001,27 +1998,27 @@ Accessible interfaces are better interfaces — for everyone. This course teache
         lessonId,
         eventType,
         positionSeconds,
-        createdAt: daysAgo(eventDaysAgo),
+        createdAt,
       })
       .run();
   }
 
   // Emma watching course 1 lesson 1 (8 min video)
-  addWatchEvent(students[0].id, course1LessonIds[0], "play", 0, 50);
-  addWatchEvent(students[0].id, course1LessonIds[0], "pause", 180, 50);
-  addWatchEvent(students[0].id, course1LessonIds[0], "play", 180, 49);
-  addWatchEvent(students[0].id, course1LessonIds[0], "ended", 480, 49);
+  addWatchEvent(students[0].id, course1LessonIds[0], "play", 0, daysAgo(50));
+  addWatchEvent(students[0].id, course1LessonIds[0], "pause", 180, daysAgo(50));
+  addWatchEvent(students[0].id, course1LessonIds[0], "play", 180, daysAgo(49));
+  addWatchEvent(students[0].id, course1LessonIds[0], "ended", 480, daysAgo(49));
 
   // James watching course 1 lesson 1
-  addWatchEvent(students[1].id, course1LessonIds[0], "play", 0, 45);
-  addWatchEvent(students[1].id, course1LessonIds[0], "ended", 480, 45);
+  addWatchEvent(students[1].id, course1LessonIds[0], "play", 0, daysAgo(45));
+  addWatchEvent(students[1].id, course1LessonIds[0], "ended", 480, daysAgo(45));
 
   // Liam started watching course 2 lesson 1 but stopped mid-way
-  addWatchEvent(students[3].id, course2LessonIds[0], "play", 0, 22);
-  addWatchEvent(students[3].id, course2LessonIds[0], "pause", 300, 22);
-  addWatchEvent(students[3].id, course2LessonIds[0], "seek", 150, 21);
-  addWatchEvent(students[3].id, course2LessonIds[0], "play", 150, 21);
-  addWatchEvent(students[3].id, course2LessonIds[0], "pause", 360, 21);
+  addWatchEvent(students[3].id, course2LessonIds[0], "play", 0, daysAgo(22));
+  addWatchEvent(students[3].id, course2LessonIds[0], "pause", 300, daysAgo(22));
+  addWatchEvent(students[3].id, course2LessonIds[0], "seek", 150, daysAgo(21));
+  addWatchEvent(students[3].id, course2LessonIds[0], "play", 150, daysAgo(21));
+  addWatchEvent(students[3].id, course2LessonIds[0], "pause", 360, daysAgo(21));
 
   console.log("Created video watch events.");
 
@@ -2409,24 +2406,6 @@ Accessible interfaces are better interfaces — for everyone. This course teache
     recordQuizAttempt(userId, quiz, correct, minutesAgo(at));
   }
 
-  function watch(
-    userId: number,
-    lessonId: number,
-    eventType: string,
-    positionSeconds: number,
-    at: number
-  ) {
-    db.insert(schema.videoWatchEvents)
-      .values({
-        userId,
-        lessonId,
-        eventType,
-        positionSeconds,
-        createdAt: minutesAgo(at),
-      })
-      .run();
-  }
-
   // Works through a course in order from `startAt` (minutes before the anchor).
   // About 30% finish; the rest stop part-way, skewed towards the early lessons,
   // which gives the funnel its drop-off. Pace varies from bingeing to a lesson
@@ -2449,16 +2428,9 @@ Accessible interfaces are better interfaces — for everyone. This course teache
       at = next;
       const lessonId = course.lessonIds[completed];
       const minutes = lessonDurations.get(lessonId)!;
-      watch(userId, lessonId, "play", 0, at + minutes);
-      watch(userId, lessonId, "ended", minutes * 60, at);
-      db.insert(schema.lessonProgress)
-        .values({
-          userId,
-          lessonId,
-          status: LessonProgressStatus.Completed,
-          completedAt: minutesAgo(at),
-        })
-        .run();
+      addWatchEvent(userId, lessonId, "play", 0, minutesAgo(at + minutes));
+      addWatchEvent(userId, lessonId, "ended", minutes * 60, minutesAgo(at));
+      markComplete(userId, lessonId, minutesAgo(at));
       completed++;
 
       const quiz = quizByLesson.get(lessonId);
@@ -2480,20 +2452,19 @@ Accessible interfaces are better interfaces — for everyone. This course teache
     // Many who stopped have the next lesson open, part-watched.
     if (completed < total && rng.next() < 0.6) {
       const lessonId = course.lessonIds[completed];
-      db.insert(schema.lessonProgress)
-        .values({ userId, lessonId, status: LessonProgressStatus.InProgress })
-        .run();
+      markInProgress(userId, lessonId);
       const watchedAt = at - rng.int(30, MINUTES_PER_DAY);
       if (watchedAt > 0) {
         const stoppedAt = rng.int(30, lessonDurations.get(lessonId)! * 60 - 30);
-        watch(
+        const startedAt = watchedAt + Math.ceil(stoppedAt / 60);
+        addWatchEvent(userId, lessonId, "play", 0, minutesAgo(startedAt));
+        addWatchEvent(
           userId,
           lessonId,
-          "play",
-          0,
-          watchedAt + Math.ceil(stoppedAt / 60)
+          "pause",
+          stoppedAt,
+          minutesAgo(watchedAt)
         );
-        watch(userId, lessonId, "pause", stoppedAt, watchedAt);
       }
     }
   }
