@@ -58,6 +58,71 @@ function insertInstructor(email: string) {
     .get();
 }
 
+function insertStudent(email: string) {
+  return testDb
+    .insert(schema.users)
+    .values({ name: email, email, role: schema.UserRole.Student })
+    .returning()
+    .get();
+}
+
+function insertEnrollment(
+  userId: number,
+  courseId: number,
+  enrolledAt: string,
+  completedAt: string | null = null
+) {
+  return testDb
+    .insert(schema.enrollments)
+    .values({ userId, courseId, enrolledAt, completedAt })
+    .returning()
+    .get();
+}
+
+let enrollee = 0;
+
+/** Enrolls a fresh student, so one course can hold many enrollments. */
+function enroll(courseId: number, enrolledAt: string, completedAt: string | null = null) {
+  enrollee += 1;
+  const student = insertStudent(`enrollee-${enrollee}@example.com`);
+  return insertEnrollment(student.id, courseId, enrolledAt, completedAt);
+}
+
+let lessonCount = 0;
+
+function insertLesson(courseId: number) {
+  lessonCount += 1;
+  const mod = testDb
+    .insert(schema.modules)
+    .values({ courseId, title: `Module ${lessonCount}`, position: lessonCount })
+    .returning()
+    .get();
+  return testDb
+    .insert(schema.lessons)
+    .values({ moduleId: mod.id, title: `Lesson ${lessonCount}`, position: 1 })
+    .returning()
+    .get();
+}
+
+function insertWatch(userId: number, lessonId: number, createdAt: string) {
+  testDb
+    .insert(schema.videoWatchEvents)
+    .values({ userId, lessonId, eventType: "play", positionSeconds: 0, createdAt })
+    .run();
+}
+
+function insertLessonProgress(
+  userId: number,
+  lessonId: number,
+  status: schema.LessonProgressStatus,
+  completedAt: string | null
+) {
+  testDb
+    .insert(schema.lessonProgress)
+    .values({ userId, lessonId, status, completedAt })
+    .run();
+}
+
 describe("analyticsService", () => {
   beforeEach(() => {
     testDb = createTestDb();
@@ -279,6 +344,163 @@ describe("analyticsService", () => {
     });
   });
 
+  describe("getInstructorOverview new enrollments", () => {
+    it("counts enrollments dated within the period and the previous period", () => {
+      enroll(base.course.id, "2026-10-30T00:00:00.000Z"); // first instant of 30d
+      enroll(base.course.id, "2026-11-28T12:00:00.000Z"); // exactly now
+      enroll(base.course.id, "2026-11-28T12:00:00.001Z"); // after now
+      enroll(base.course.id, "2026-10-29T23:59:59.999Z"); // previous, last instant
+      enroll(base.course.id, "2026-09-30T00:00:00.000Z"); // previous, first instant
+      enroll(base.course.id, "2026-09-29T23:59:59.999Z"); // before previous
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("30d"), NOW);
+
+      expect(overview.newEnrollments).toEqual({ value: 2, previous: 2 });
+    });
+
+    it("counts every enrollment up to now with no comparison for all time", () => {
+      enroll(base.course.id, "2019-03-01T00:00:00.000Z");
+      enroll(base.course.id, "2026-11-01T00:00:00.000Z");
+      insertPurchase(base.course.id, 100, "2026-10-01T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("all"), NOW);
+
+      expect(overview.newEnrollments).toEqual({ value: 2, previous: null });
+    });
+
+    it("excludes drafts and other instructors' courses", () => {
+      const other = insertInstructor("other@example.com");
+      const otherCourse = insertCourse(other.id, schema.CourseStatus.Published);
+      const draft = insertCourse(base.instructor.id, schema.CourseStatus.Draft);
+      const archived = insertCourse(base.instructor.id, schema.CourseStatus.Archived);
+      enroll(otherCourse.id, "2026-11-25T00:00:00.000Z");
+      enroll(draft.id, "2026-11-25T00:00:00.000Z");
+      enroll(archived.id, "2026-11-25T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("7d"), NOW);
+
+      expect(overview.newEnrollments).toEqual({ value: 1, previous: 0 });
+    });
+  });
+
+  describe("getInstructorOverview active students", () => {
+    it("counts each user once whether they watched, completed, or both", () => {
+      const lesson = insertLesson(base.course.id);
+      const watcher = insertStudent("watcher@example.com");
+      const completer = insertStudent("completer@example.com");
+      const both = insertStudent("both@example.com");
+      insertWatch(watcher.id, lesson.id, "2026-11-27T10:00:00.000Z");
+      insertWatch(watcher.id, lesson.id, "2026-11-27T11:00:00.000Z");
+      insertLessonProgress(completer.id, lesson.id, schema.LessonProgressStatus.Completed, "2026-11-26T10:00:00.000Z");
+      insertWatch(both.id, lesson.id, "2026-11-25T10:00:00.000Z");
+      insertLessonProgress(both.id, lesson.id, schema.LessonProgressStatus.Completed, "2026-11-25T11:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("30d"), NOW);
+
+      expect(overview.activeStudents).toEqual({ value: 3, previous: 0 });
+    });
+
+    it("uses the 7 days ending at now and the 7 days before, whatever the period", () => {
+      const lesson = insertLesson(base.course.id);
+      const current = insertStudent("current@example.com");
+      const edge = insertStudent("edge@example.com");
+      const previous = insertStudent("previous@example.com");
+      const older = insertStudent("older@example.com");
+      const future = insertStudent("future@example.com");
+      insertWatch(current.id, lesson.id, "2026-11-28T12:00:00.000Z"); // exactly now
+      insertWatch(edge.id, lesson.id, "2026-11-21T12:00:00.000Z"); // first instant of current 7 days
+      insertWatch(previous.id, lesson.id, "2026-11-21T11:59:59.999Z"); // previous, last instant
+      insertLessonProgress(previous.id, lesson.id, schema.LessonProgressStatus.Completed, "2026-11-14T12:00:00.000Z");
+      insertWatch(older.id, lesson.id, "2026-11-14T11:59:59.999Z"); // before previous
+      insertWatch(future.id, lesson.id, "2026-11-28T12:00:00.001Z"); // after now
+
+      for (const key of ["7d", "90d", "all"]) {
+        const overview = getInstructorOverview(base.instructor.id, readPeriod(key), NOW);
+        expect(overview.activeStudents).toEqual({ value: 2, previous: 1 });
+      }
+    });
+
+    it("ignores lessons not marked complete and progress without a completion date", () => {
+      const lesson = insertLesson(base.course.id);
+      const started = insertStudent("started@example.com");
+      const undated = insertStudent("undated@example.com");
+      insertLessonProgress(started.id, lesson.id, schema.LessonProgressStatus.InProgress, "2026-11-27T10:00:00.000Z");
+      insertLessonProgress(undated.id, lesson.id, schema.LessonProgressStatus.Completed, null);
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("30d"), NOW);
+
+      expect(overview.activeStudents).toEqual({ value: 0, previous: 0 });
+    });
+
+    it("excludes drafts and other instructors' courses", () => {
+      const other = insertInstructor("other@example.com");
+      const otherLesson = insertLesson(insertCourse(other.id, schema.CourseStatus.Published).id);
+      const draftLesson = insertLesson(insertCourse(base.instructor.id, schema.CourseStatus.Draft).id);
+      const archivedLesson = insertLesson(insertCourse(base.instructor.id, schema.CourseStatus.Archived).id);
+      const a = insertStudent("a@example.com");
+      const b = insertStudent("b@example.com");
+      const c = insertStudent("c@example.com");
+      insertWatch(a.id, otherLesson.id, "2026-11-27T10:00:00.000Z");
+      insertLessonProgress(b.id, draftLesson.id, schema.LessonProgressStatus.Completed, "2026-11-27T10:00:00.000Z");
+      insertWatch(c.id, archivedLesson.id, "2026-11-27T10:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("30d"), NOW);
+
+      expect(overview.activeStudents).toEqual({ value: 1, previous: 0 });
+    });
+  });
+
+  describe("getInstructorOverview completion", () => {
+    it("divides completed enrollments by all enrollments, and averages enrolled-to-completed time", () => {
+      enroll(base.course.id, "2026-01-01T00:00:00.000Z", "2026-01-03T00:00:00.000Z"); // 2 days
+      enroll(base.course.id, "2025-06-01T00:00:00.000Z", "2025-06-05T00:00:00.000Z"); // 4 days
+      enroll(base.course.id, "2026-11-01T00:00:00.000Z");
+      enroll(base.course.id, "2026-11-20T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("30d"), NOW);
+
+      expect(overview.completionRate).toBe(0.5);
+      expect(overview.averageTimeToCompleteMs).toBe(3 * 86_400_000);
+    });
+
+    it("does not change with the period", () => {
+      enroll(base.course.id, "2020-01-01T00:00:00.000Z", "2020-01-02T00:00:00.000Z");
+      enroll(base.course.id, "2026-11-27T00:00:00.000Z");
+
+      for (const key of ["7d", "30d", "90d", "12m", "all"]) {
+        const overview = getInstructorOverview(base.instructor.id, readPeriod(key), NOW);
+        expect(overview.completionRate).toBe(0.5);
+        expect(overview.averageTimeToCompleteMs).toBe(86_400_000);
+      }
+    });
+
+    it("excludes drafts and other instructors' courses", () => {
+      const other = insertInstructor("other@example.com");
+      const otherCourse = insertCourse(other.id, schema.CourseStatus.Published);
+      const draft = insertCourse(base.instructor.id, schema.CourseStatus.Draft);
+      const archived = insertCourse(base.instructor.id, schema.CourseStatus.Archived);
+      enroll(otherCourse.id, "2026-01-01T00:00:00.000Z", "2026-01-11T00:00:00.000Z");
+      enroll(draft.id, "2026-01-01T00:00:00.000Z", "2026-01-11T00:00:00.000Z");
+      enroll(draft.id, "2026-01-01T00:00:00.000Z");
+      enroll(archived.id, "2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z");
+      enroll(base.course.id, "2026-01-01T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("30d"), NOW);
+
+      expect(overview.completionRate).toBe(0.5);
+      expect(overview.averageTimeToCompleteMs).toBe(86_400_000);
+    });
+
+    it("has no average when enrollments exist but none are complete", () => {
+      enroll(base.course.id, "2026-11-01T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, readPeriod("30d"), NOW);
+
+      expect(overview.completionRate).toBe(0);
+      expect(overview.averageTimeToCompleteMs).toBeNull();
+    });
+  });
+
   describe("getInstructorOverview with no data", () => {
     it("reports no included courses, and zeros, for an instructor with only drafts", () => {
       const newcomer = insertInstructor("new@example.com");
@@ -298,6 +520,17 @@ describe("analyticsService", () => {
       expect(overview.hasCourses).toBe(true);
       expect(overview.revenue).toEqual({ value: 0, previous: null });
       expect(overview.revenueSeries).toEqual([{ start: "2026-11-01", revenue: 0 }]);
+    });
+
+    it("has zero counts and no rate or average for an instructor with no enrollments", () => {
+      for (const key of ["30d", "all"]) {
+        const overview = getInstructorOverview(base.instructor.id, readPeriod(key), NOW);
+
+        expect(overview.newEnrollments.value).toBe(0);
+        expect(overview.activeStudents).toEqual({ value: 0, previous: 0 });
+        expect(overview.completionRate).toBeNull();
+        expect(overview.averageTimeToCompleteMs).toBeNull();
+      }
     });
   });
 });
