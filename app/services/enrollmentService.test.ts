@@ -24,7 +24,36 @@ import {
   getUserEnrolledCourses,
   getCourseEnrolledStudents,
   markEnrollmentComplete,
+  backfillEnrollmentCompletions,
 } from "./enrollmentService";
+
+// Creates a module with `count` lessons in the course and returns the lesson ids.
+function createLessons(courseId: number, count: number) {
+  const mod = testDb
+    .insert(schema.modules)
+    .values({ courseId, title: "Module", position: 1 })
+    .returning()
+    .get();
+  return Array.from({ length: count }, (_, i) =>
+    testDb
+      .insert(schema.lessons)
+      .values({ moduleId: mod.id, title: `Lesson ${i + 1}`, position: i + 1 })
+      .returning()
+      .get().id
+  );
+}
+
+function recordCompletedLesson(userId: number, lessonId: number, completedAt: string) {
+  testDb
+    .insert(schema.lessonProgress)
+    .values({
+      userId,
+      lessonId,
+      status: schema.LessonProgressStatus.Completed,
+      completedAt,
+    })
+    .run();
+}
 
 describe("enrollmentService", () => {
   beforeEach(() => {
@@ -219,6 +248,62 @@ describe("enrollmentService", () => {
       expect(result).toBeDefined();
       expect(result!.completedAt).toBeDefined();
       expect(result!.completedAt).not.toBeNull();
+    });
+  });
+
+  describe("backfillEnrollmentCompletions", () => {
+    it("sets completedAt to the latest lesson completion when every lesson is complete", () => {
+      const [first, second] = createLessons(base.course.id, 2);
+      enrollUser(base.user.id, base.course.id, false, false);
+      recordCompletedLesson(base.user.id, second, "2026-03-10T09:00:00.000Z");
+      recordCompletedLesson(base.user.id, first, "2026-03-01T09:00:00.000Z");
+
+      backfillEnrollmentCompletions();
+
+      expect(findEnrollment(base.user.id, base.course.id)?.completedAt).toBe(
+        "2026-03-10T09:00:00.000Z"
+      );
+    });
+
+    it("leaves enrollments with incomplete lessons untouched", () => {
+      const [first] = createLessons(base.course.id, 2);
+      enrollUser(base.user.id, base.course.id, false, false);
+      recordCompletedLesson(base.user.id, first, "2026-03-01T09:00:00.000Z");
+
+      backfillEnrollmentCompletions();
+
+      expect(findEnrollment(base.user.id, base.course.id)?.completedAt).toBeNull();
+    });
+
+    it("keeps an existing completedAt", () => {
+      const [first] = createLessons(base.course.id, 1);
+      testDb
+        .insert(schema.enrollments)
+        .values({
+          userId: base.user.id,
+          courseId: base.course.id,
+          completedAt: "2026-02-01T09:00:00.000Z",
+        })
+        .run();
+      recordCompletedLesson(base.user.id, first, "2026-03-01T09:00:00.000Z");
+
+      backfillEnrollmentCompletions();
+
+      expect(findEnrollment(base.user.id, base.course.id)?.completedAt).toBe(
+        "2026-02-01T09:00:00.000Z"
+      );
+    });
+
+    it("updates nothing on a second run", () => {
+      const [first] = createLessons(base.course.id, 1);
+      enrollUser(base.user.id, base.course.id, false, false);
+      recordCompletedLesson(base.user.id, first, "2026-03-01T09:00:00.000Z");
+
+      expect(backfillEnrollmentCompletions()).toBe(1);
+      expect(backfillEnrollmentCompletions()).toBe(0);
+      expect(findEnrollment(base.user.id, base.course.id)?.completedAt).toBe(
+        "2026-03-01T09:00:00.000Z"
+      );
     });
   });
 

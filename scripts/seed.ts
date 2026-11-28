@@ -1386,6 +1386,12 @@ You've completed the Building REST APIs course. You now have the skills to build
   // - Liam: enrolled in course 2 only (just started, abandoned)
   // - Sophia: enrolled in course 1 only (recently enrolled, barely started)
 
+  // James completes course 1 lesson i at daysAgo(jamesFirstLessonDaysAgo - i),
+  // so his enrollment's completedAt is the day of his last lesson.
+  const jamesFirstLessonDaysAgo = 45;
+  const jamesCompletedDaysAgo =
+    jamesFirstLessonDaysAgo - (course1LessonIds.length - 1);
+
   db.insert(schema.enrollments)
     .values([
       { userId: students[0].id, courseId: course1.id, enrolledAt: daysAgo(50) },
@@ -1394,7 +1400,7 @@ You've completed the Building REST APIs course. You now have the skills to build
         userId: students[1].id,
         courseId: course1.id,
         enrolledAt: daysAgo(45),
-        completedAt: daysAgo(10),
+        completedAt: daysAgo(jamesCompletedDaysAgo),
       },
       { userId: students[2].id, courseId: course1.id, enrolledAt: daysAgo(35) },
       { userId: students[2].id, courseId: course2.id, enrolledAt: daysAgo(30) },
@@ -1631,7 +1637,7 @@ You've completed the Building REST APIs course. You now have the skills to build
 
   // James (students[1]) — completed all of course 1
   for (let i = 0; i < course1LessonIds.length; i++) {
-    markComplete(students[1].id, course1LessonIds[i], 45 - i);
+    markComplete(students[1].id, course1LessonIds[i], jamesFirstLessonDaysAgo - i);
   }
 
   // Olivia (students[2]) — just started course 1 (3 lessons done)

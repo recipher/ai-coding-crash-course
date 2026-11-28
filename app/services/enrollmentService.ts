@@ -1,4 +1,4 @@
-import { eq, and, sql } from "drizzle-orm";
+import { eq, and, sql, isNull } from "drizzle-orm";
 import { db } from "~/db";
 import {
   enrollments,
@@ -8,6 +8,7 @@ import {
   lessonProgress,
   LessonProgressStatus,
 } from "~/db/schema";
+import { getCompletedLessonCount, getTotalLessonCount } from "./progressService";
 
 // ─── Enrollment Service ───
 // Handles enrollment, unenrollment, duplicate prevention, and enrollment validation.
@@ -119,6 +120,55 @@ export function markEnrollmentComplete(userId: number, courseId: number) {
     )
     .returning()
     .get();
+}
+
+// One-off repair for enrollments whose course was finished before completion
+// was recorded. Dates each one at the user's latest lesson completion in the
+// course. Only fills null values, so it is safe to run more than once.
+// Returns the number of enrollments updated.
+export function backfillEnrollmentCompletions() {
+  const incomplete = db
+    .select()
+    .from(enrollments)
+    .where(isNull(enrollments.completedAt))
+    .all();
+
+  let updated = 0;
+
+  for (const enrollment of incomplete) {
+    const { userId, courseId } = enrollment;
+    const totalLessons = getTotalLessonCount(courseId);
+    if (totalLessons === 0) continue;
+    if (getCompletedLessonCount(userId, courseId) < totalLessons) continue;
+
+    const latestLessonCompletion = db
+      .select({
+        completedAt: sql<string | null>`max(${lessonProgress.completedAt})`,
+      })
+      .from(lessonProgress)
+      .innerJoin(lessons, eq(lessonProgress.lessonId, lessons.id))
+      .innerJoin(modules, eq(lessons.moduleId, modules.id))
+      .where(
+        and(
+          eq(lessonProgress.userId, userId),
+          eq(modules.courseId, courseId),
+          eq(lessonProgress.status, LessonProgressStatus.Completed)
+        )
+      )
+      .get()?.completedAt;
+
+    if (!latestLessonCompletion) continue;
+
+    db.update(enrollments)
+      .set({ completedAt: latestLessonCompletion })
+      .where(
+        and(eq(enrollments.id, enrollment.id), isNull(enrollments.completedAt))
+      )
+      .run();
+    updated++;
+  }
+
+  return updated;
 }
 
 export function getUserEnrolledCourses(userId: number) {
