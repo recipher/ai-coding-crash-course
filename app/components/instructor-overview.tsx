@@ -10,21 +10,19 @@ import {
 } from "~/components/ui/chart";
 import { PERIODS, type Grouping, type Period } from "~/lib/analytics-period";
 import { cn, formatCurrency } from "~/lib/utils";
+// Type-only: erased at build time, so the service (and ~/db) never reach the client.
+import type { Metric, getInstructorOverview } from "~/services/analyticsService";
 
-interface Metric {
-  value: number;
-  previous: number | null;
-}
+export type InstructorOverviewData = ReturnType<typeof getInstructorOverview>;
 
-interface SeriesBucket {
-  start: string;
-  revenue: number;
-}
+const formatCount = (n: number) => n.toLocaleString("en-US");
 
-export interface InstructorOverviewData {
-  hasCourses: boolean;
-  revenue: Metric;
-  revenueSeries: SeriesBucket[];
+function formatDuration(ms: number) {
+  const days = ms / 86_400_000;
+  if (days >= 1) return `${days.toFixed(1).replace(/\.0$/, "")} days`;
+  const hours = ms / 3_600_000;
+  if (hours >= 1) return `${hours.toFixed(1).replace(/\.0$/, "")} hours`;
+  return `${Math.max(1, Math.round(ms / 60_000))} min`;
 }
 
 const chartConfig = {
@@ -62,7 +60,15 @@ export function PeriodPicker({ period }: { period: Period }) {
   );
 }
 
-function Comparison({ metric }: { metric: Metric }) {
+function Comparison({
+  metric,
+  format,
+  label = "previous period",
+}: {
+  metric: Metric;
+  format: (n: number) => string;
+  label?: string;
+}) {
   if (metric.previous === null) return null;
 
   const { value, previous } = metric;
@@ -74,10 +80,34 @@ function Comparison({ metric }: { metric: Metric }) {
     <p className="mt-1 flex items-center gap-1 text-xs text-muted-foreground">
       <Icon className={cn("size-3.5", up ? "text-green-600" : "text-red-600")} />
       {change === null ? "" : `${change >= 0 ? "+" : ""}${change.toFixed(0)}% `}
-      vs {formatCurrency(previous)} previous period
+      vs {format(previous)} {label}
     </p>
   );
 }
+
+function SummaryCard({
+  title,
+  value,
+  children,
+}: {
+  title: string;
+  value: string;
+  children?: React.ReactNode;
+}) {
+  return (
+    <Card className="gap-2">
+      <CardHeader>
+        <CardDescription>{title}</CardDescription>
+        <CardTitle className="text-2xl">{value}</CardTitle>
+      </CardHeader>
+      <CardContent>{children}</CardContent>
+    </Card>
+  );
+}
+
+const Note = ({ children }: { children: React.ReactNode }) => (
+  <p className="mt-1 text-xs text-muted-foreground">{children}</p>
+);
 
 export function InstructorOverview({
   overview,
@@ -109,16 +139,41 @@ export function InstructorOverview({
         <PeriodPicker period={period} />
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Card className="gap-2">
-          <CardHeader>
-            <CardDescription>Revenue</CardDescription>
-            <CardTitle className="text-2xl">{formatCurrency(overview.revenue.value)}</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <Comparison metric={overview.revenue} />
-          </CardContent>
-        </Card>
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+        <SummaryCard title="Revenue" value={formatCurrency(overview.revenue.value)}>
+          <Comparison metric={overview.revenue} format={formatCurrency} />
+        </SummaryCard>
+        <SummaryCard title="New enrollments" value={formatCount(overview.newEnrollments.value)}>
+          <Comparison metric={overview.newEnrollments} format={formatCount} />
+        </SummaryCard>
+        <SummaryCard title="Active students" value={formatCount(overview.activeStudents.value)}>
+          <Note>Last 7 days, whatever the period</Note>
+          <Comparison
+            metric={overview.activeStudents}
+            format={formatCount}
+            label="the 7 days before"
+          />
+        </SummaryCard>
+        <SummaryCard
+          title="Completion rate (all time)"
+          value={
+            overview.completionRate === null
+              ? "—"
+              : `${Math.round(overview.completionRate * 100)}%`
+          }
+        >
+          <Note>Of all enrollments in your courses</Note>
+        </SummaryCard>
+        <SummaryCard
+          title="Avg. time to complete (all time)"
+          value={
+            overview.averageTimeToCompleteMs === null
+              ? "—"
+              : formatDuration(overview.averageTimeToCompleteMs)
+          }
+        >
+          <Note>From enrolling to finishing</Note>
+        </SummaryCard>
       </div>
 
       <Card>

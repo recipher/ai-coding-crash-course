@@ -5,7 +5,17 @@
 
 import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { db } from "~/db";
-import { CourseStatus, courses, purchases } from "~/db/schema";
+import {
+  CourseStatus,
+  LessonProgressStatus,
+  courses,
+  enrollments,
+  lessonProgress,
+  lessons,
+  modules,
+  purchases,
+  videoWatchEvents,
+} from "~/db/schema";
 import type { Grouping, Period } from "~/lib/analytics-period";
 
 export { PERIODS, readPeriod } from "~/lib/analytics-period";
@@ -210,6 +220,109 @@ function earliestPurchase(instructorId: number) {
   return row?.earliest ?? null;
 }
 
+// ─── Enrollments ───
+
+function enrollmentsBetween(instructorId: number, window: Window) {
+  const row = db
+    .select({ count: sql<number>`count(*)` })
+    .from(enrollments)
+    .innerJoin(courses, eq(enrollments.courseId, courses.id))
+    .where(
+      and(
+        includedCourses(instructorId),
+        gte(enrollments.enrolledAt, window.start),
+        lt(enrollments.enrolledAt, window.end)
+      )
+    )
+    .get();
+  return row?.count ?? 0;
+}
+
+function earliestEnrollment(instructorId: number) {
+  const row = db
+    .select({ earliest: sql<string | null>`min(${enrollments.enrolledAt})` })
+    .from(enrollments)
+    .innerJoin(courses, eq(enrollments.courseId, courses.id))
+    .where(includedCourses(instructorId))
+    .get();
+  return row?.earliest ?? null;
+}
+
+/**
+ * All-time completion across included courses, from enrollment completion
+ * timestamps. Rate and average are null when there is nothing to divide by.
+ */
+function completionStats(instructorId: number) {
+  const row = db
+    .select({
+      total: sql<number>`count(*)`,
+      completed: sql<number>`count(${enrollments.completedAt})`,
+      averageMs: sql<number | null>`round(avg(
+        (julianday(${enrollments.completedAt}) - julianday(${enrollments.enrolledAt})) * ${DAY_MS}
+      ))`,
+    })
+    .from(enrollments)
+    .innerJoin(courses, eq(enrollments.courseId, courses.id))
+    .where(includedCourses(instructorId))
+    .get();
+  const total = row?.total ?? 0;
+  return {
+    completionRate: total === 0 ? null : (row?.completed ?? 0) / total,
+    averageTimeToCompleteMs: row?.averageMs ?? null,
+  };
+}
+
+// ─── Active students ───
+
+/**
+ * Distinct users who watched a video, or had a lesson marked complete, in the
+ * instructor's included courses during `window`. The SQL union dedupes users
+ * who did both.
+ */
+function activeStudentsBetween(instructorId: number, window: Window) {
+  const watched = db
+    .select({ userId: videoWatchEvents.userId })
+    .from(videoWatchEvents)
+    .innerJoin(lessons, eq(videoWatchEvents.lessonId, lessons.id))
+    .innerJoin(modules, eq(lessons.moduleId, modules.id))
+    .innerJoin(courses, eq(modules.courseId, courses.id))
+    .where(
+      and(
+        includedCourses(instructorId),
+        gte(videoWatchEvents.createdAt, window.start),
+        lt(videoWatchEvents.createdAt, window.end)
+      )
+    );
+  const completed = db
+    .select({ userId: lessonProgress.userId })
+    .from(lessonProgress)
+    .innerJoin(lessons, eq(lessonProgress.lessonId, lessons.id))
+    .innerJoin(modules, eq(lessons.moduleId, modules.id))
+    .innerJoin(courses, eq(modules.courseId, courses.id))
+    .where(
+      and(
+        includedCourses(instructorId),
+        eq(lessonProgress.status, LessonProgressStatus.Completed),
+        gte(lessonProgress.completedAt, window.start),
+        lt(lessonProgress.completedAt, window.end)
+      )
+    );
+  return watched.union(completed).all().length;
+}
+
+/** The 7 days ending at `now` and the 7 before, regardless of the selected period. */
+function activeStudentWindows(now: Date): { current: Window; previous: Window } {
+  const end = endOf(now);
+  const start = new Date(now.getTime() - 7 * DAY_MS).toISOString();
+  return {
+    current: { start, end },
+    previous: {
+      start: new Date(new Date(start).getTime() - 7 * DAY_MS).toISOString(),
+      end: start,
+    },
+  };
+}
+
 // ─── Overview ───
 
 export interface Metric {
@@ -228,10 +341,31 @@ export function getInstructorOverview(
     value: revenueBetween(instructorId, windows.current),
     previous: windows.previous ? revenueBetween(instructorId, windows.previous) : null,
   };
+  // "All time" for enrollments starts at the earliest enrollment, not purchase,
+  // so free-course enrollments that predate any sale still count.
+  const enrollmentWindows = resolveWindows(period, now, earliestEnrollment(instructorId));
+  const newEnrollments: Metric = {
+    value: enrollmentsBetween(instructorId, enrollmentWindows.current),
+    previous: enrollmentWindows.previous
+      ? enrollmentsBetween(instructorId, enrollmentWindows.previous)
+      : null,
+  };
+  const { completionRate, averageTimeToCompleteMs } = completionStats(instructorId);
+  const activeWindows = activeStudentWindows(now);
+  const activeStudents: Metric = {
+    value: activeStudentsBetween(instructorId, activeWindows.current),
+    previous: activeStudentsBetween(instructorId, activeWindows.previous),
+  };
   return {
     /** False when the instructor has no published or archived course yet. */
     hasCourses: hasIncludedCourses(instructorId),
     revenue,
+    newEnrollments,
+    activeStudents,
+    /** All time: completed enrollments ÷ all enrollments, or null with none. */
+    completionRate,
+    /** All time: mean of completedAt − enrolledAt in ms, or null with no completions. */
+    averageTimeToCompleteMs,
     revenueSeries: revenueSeries(instructorId, period.grouping, windows.current),
   };
 }
