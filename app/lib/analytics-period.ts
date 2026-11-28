@@ -33,10 +33,13 @@ export type PeriodWindow = DateRange & {
   grouping: Grouping;
 };
 
+/** A figure for the selected period beside the one before; null when there is no comparison. */
+export type PeriodComparison = { current: number; previous: number | null };
+
 /** One chart bar: revenue in cents for the bucket starting on `date`. */
 export type RevenueBucket = { date: string; revenue: number };
 
-const DAY_MS = 86_400_000;
+export const DAY_MS = 86_400_000;
 
 function startOfUtcDay(date: Date): Date {
   return new Date(
@@ -102,6 +105,23 @@ export function getPeriodWindow(
       };
     }
   }
+}
+
+export const ACTIVITY_WINDOW_DAYS = 7;
+
+/**
+ * Student activity always covers the 7 days ending at `now`, compared with
+ * the 7 days before, whatever period is selected.
+ */
+export function getActivityWindows(now: Date): {
+  current: DateRange;
+  previous: DateRange;
+} {
+  const start = addDays(now, -ACTIVITY_WINDOW_DAYS);
+  return {
+    current: { start, end: now },
+    previous: { start: addDays(start, -ACTIVITY_WINDOW_DAYS), end: start },
+  };
 }
 
 /**

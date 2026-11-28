@@ -23,19 +23,45 @@ import {
 } from "~/components/ui/select";
 import {
   PERIOD_LABELS,
+  DAY_MS,
   PERIODS,
   type Grouping,
   type Period,
+  type PeriodComparison,
   type RevenueBucket,
 } from "~/lib/analytics-period";
 import { formatCurrency } from "~/lib/utils";
 
 export type InstructorOverviewProps = {
   period: Period;
-  revenue: { current: number; previous: number | null };
+  revenue: PeriodComparison;
   grouping: Grouping;
   series: RevenueBucket[];
+  newEnrollments: PeriodComparison;
+  activeStudents: { current: number; previous: number };
+  /** Completed ÷ all enrollments, 0–1; null with no enrollments. */
+  completionRate: number | null;
+  averageTimeToCompleteMs: number | null;
 };
+
+function formatCount(n: number) {
+  return n.toLocaleString("en-US");
+}
+
+function formatRate(rate: number | null) {
+  return rate === null ? "—" : `${Math.round(rate * 100)}%`;
+}
+
+function formatTimeToComplete(ms: number | null) {
+  if (ms === null) return "—";
+  const days = ms / DAY_MS;
+  if (days < 1) {
+    const hours = Math.round(ms / 3_600_000);
+    return `${hours} ${hours === 1 ? "hour" : "hours"}`;
+  }
+  const rounded = Math.round(days * 10) / 10;
+  return `${rounded} ${rounded === 1 ? "day" : "days"}`;
+}
 
 const chartConfig = {
   revenue: { label: "Revenue", color: "var(--chart-1)" },
@@ -64,6 +90,10 @@ export function InstructorOverview({
   revenue,
   grouping,
   series,
+  newEnrollments,
+  activeStudents,
+  completionRate,
+  averageTimeToCompleteMs,
 }: InstructorOverviewProps) {
   const [, setSearchParams] = useSearchParams();
 
@@ -107,9 +137,10 @@ export function InstructorOverview({
           </CardHeader>
           {revenue.previous !== null && (
             <CardContent>
-              <RevenueComparison
+              <Comparison
                 current={revenue.current}
                 previous={revenue.previous}
+                format={formatCurrency}
               />
             </CardContent>
           )}
@@ -176,18 +207,86 @@ export function InstructorOverview({
           </CardContent>
         </Card>
       </div>
+
+      <div className="mt-6 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+        <StatCard
+          label="New enrollments"
+          value={formatCount(newEnrollments.current)}
+          comparison={
+            newEnrollments.previous !== null && (
+              <Comparison
+                current={newEnrollments.current}
+                previous={newEnrollments.previous}
+                format={formatCount}
+              />
+            )
+          }
+        />
+        <StatCard
+          label="Active students"
+          note="Last 7 days, whatever the period"
+          value={formatCount(activeStudents.current)}
+          comparison={
+            <Comparison
+              current={activeStudents.current}
+              previous={activeStudents.previous}
+              format={formatCount}
+              previousLabel="in the 7 days before"
+            />
+          }
+        />
+        <StatCard
+          label="Completion rate"
+          note="All time"
+          value={formatRate(completionRate)}
+        />
+        <StatCard
+          label="Average time to complete"
+          note="All time"
+          value={formatTimeToComplete(averageTimeToCompleteMs)}
+        />
+      </div>
     </section>
   );
 }
 
-function RevenueComparison({
+function StatCard({
+  label,
+  note,
+  value,
+  comparison,
+}: {
+  label: string;
+  note?: string;
+  value: string;
+  comparison?: React.ReactNode;
+}) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardDescription>
+          {label}
+          {note && <span className="block text-xs">{note}</span>}
+        </CardDescription>
+        <CardTitle className="text-3xl tabular-nums">{value}</CardTitle>
+      </CardHeader>
+      {comparison && <CardContent>{comparison}</CardContent>}
+    </Card>
+  );
+}
+
+function Comparison({
   current,
   previous,
+  format,
+  previousLabel = "in the previous period",
 }: {
   current: number;
   previous: number;
+  format: (n: number) => string;
+  previousLabel?: string;
 }) {
-  const vsPrevious = `vs ${formatCurrency(previous)} in the previous period`;
+  const vsPrevious = `vs ${format(previous)} ${previousLabel}`;
 
   if (previous === 0) {
     return <p className="text-sm text-muted-foreground">{vsPrevious}</p>;

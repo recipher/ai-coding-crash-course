@@ -161,6 +161,10 @@ export default function InstructorDashboard({
           revenue={overview.revenue}
           grouping={overview.grouping}
           series={overview.series}
+          newEnrollments={overview.newEnrollments}
+          activeStudents={overview.activeStudents}
+          completionRate={overview.completionRate}
+          averageTimeToCompleteMs={overview.averageTimeToCompleteMs}
         />
       ) : (
         <div className="mb-10 flex flex-col items-center justify-center rounded-lg border border-dashed py-10 text-center">
@@ -169,7 +173,7 @@ export default function InstructorDashboard({
             Publish a course to start seeing analytics
           </h2>
           <p className="mt-1 text-sm text-muted-foreground">
-            Revenue from your published and archived courses will appear here.
+            Revenue, enrollments and activity from your published and archived courses will appear here.
           </p>
         </div>
       )}
