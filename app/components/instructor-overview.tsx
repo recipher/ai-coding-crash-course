@@ -1,4 +1,3 @@
-import { useSearchParams } from "react-router";
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import { BarChart3, TrendingDown, TrendingUp } from "lucide-react";
 import {
@@ -14,17 +13,10 @@ import {
   ChartTooltipContent,
   type ChartConfig,
 } from "~/components/ui/chart";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "~/components/ui/select";
+import { PeriodPicker } from "~/components/period-picker";
 import {
   PERIOD_LABELS,
   DAY_MS,
-  PERIODS,
   type Grouping,
   type Period,
   type PeriodComparison,
@@ -95,36 +87,13 @@ export function InstructorOverview({
   completionRate,
   averageTimeToCompleteMs,
 }: InstructorOverviewProps) {
-  const [, setSearchParams] = useSearchParams();
-
-  function handlePeriodChange(value: string) {
-    setSearchParams(
-      (params) => {
-        params.set("period", value);
-        return params;
-      },
-      { preventScrollReset: true }
-    );
-  }
-
   return (
     <section className="mb-10" aria-labelledby="overview-heading">
       <div className="mb-4 flex items-center justify-between">
         <h2 id="overview-heading" className="text-xl font-semibold">
           Overview
         </h2>
-        <Select value={period} onValueChange={handlePeriodChange}>
-          <SelectTrigger className="w-40" aria-label="Period">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {PERIODS.map((p) => (
-              <SelectItem key={p} value={p}>
-                {PERIOD_LABELS[p]}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <PeriodPicker period={period} />
       </div>
 
       <div className="grid gap-6 lg:grid-cols-3">
