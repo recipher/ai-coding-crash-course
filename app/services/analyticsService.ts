@@ -39,7 +39,10 @@ function reportableCoursesOf(instructorId: number) {
   );
 }
 
-function purchasesBetween(instructorId: number, { start, end }: DateRange) {
+/** A condition on `courses` choosing which courses a figure covers. */
+type CourseScope = SQL | undefined;
+
+function purchasesBetween(scope: CourseScope, { start, end }: DateRange) {
   return db
     .select({
       amountPaid: purchases.amountPaid,
@@ -49,7 +52,7 @@ function purchasesBetween(instructorId: number, { start, end }: DateRange) {
     .innerJoin(courses, eq(purchases.courseId, courses.id))
     .where(
       and(
-        reportableCoursesOf(instructorId),
+        scope,
         gte(purchases.createdAt, start.toISOString()),
         lt(purchases.createdAt, end.toISOString())
       )
@@ -93,7 +96,7 @@ function hasReportableCourses(instructorId: number) {
  * The first purchase matching `scope` (a condition on purchases and their
  * course), which anchors the "all time" window. Null when there is none.
  */
-function earliestPurchaseDate(scope: SQL | undefined): Date | null {
+function earliestPurchaseDate(scope: CourseScope): Date | null {
   const row = db
     .select({ first: sql<string | null>`min(${purchases.createdAt})` })
     .from(purchases)
@@ -103,17 +106,14 @@ function earliestPurchaseDate(scope: SQL | undefined): Date | null {
   return row?.first ? new Date(row.first) : null;
 }
 
-function countEnrollmentsBetween(
-  instructorId: number,
-  { start, end }: DateRange
-) {
+function countEnrollmentsBetween(scope: CourseScope, { start, end }: DateRange) {
   const row = db
     .select({ count: sql<number>`count(*)` })
     .from(enrollments)
     .innerJoin(courses, eq(enrollments.courseId, courses.id))
     .where(
       and(
-        reportableCoursesOf(instructorId),
+        scope,
         gte(enrollments.enrolledAt, start.toISOString()),
         lt(enrollments.enrolledAt, end.toISOString())
       )
@@ -122,22 +122,22 @@ function countEnrollmentsBetween(
   return row?.count ?? 0;
 }
 
-/** Ids of every lesson in the instructor's reportable courses, as a subquery. */
-function reportableLessonIds(instructorId: number) {
+/** Ids of every lesson in the scoped courses, as a subquery. */
+function lessonIdsIn(scope: CourseScope) {
   return db
     .select({ id: lessons.id })
     .from(lessons)
     .innerJoin(modules, eq(lessons.moduleId, modules.id))
     .innerJoin(courses, eq(modules.courseId, courses.id))
-    .where(reportableCoursesOf(instructorId));
+    .where(scope);
 }
 
 /**
  * Distinct users who watched video or completed a lesson (with a completion
- * date) in the instructor's reportable courses during the range.
+ * date) in the scoped courses during the range.
  */
 function countActiveStudentsBetween(
-  instructorId: number,
+  scope: CourseScope,
   { start, end }: DateRange
 ) {
   const from = start.toISOString();
@@ -147,7 +147,7 @@ function countActiveStudentsBetween(
     .from(videoWatchEvents)
     .where(
       and(
-        inArray(videoWatchEvents.lessonId, reportableLessonIds(instructorId)),
+        inArray(videoWatchEvents.lessonId, lessonIdsIn(scope)),
         gte(videoWatchEvents.createdAt, from),
         lt(videoWatchEvents.createdAt, to)
       )
@@ -157,7 +157,7 @@ function countActiveStudentsBetween(
     .from(lessonProgress)
     .where(
       and(
-        inArray(lessonProgress.lessonId, reportableLessonIds(instructorId)),
+        inArray(lessonProgress.lessonId, lessonIdsIn(scope)),
         eq(lessonProgress.status, LessonProgressStatus.Completed),
         gte(lessonProgress.completedAt, from),
         lt(lessonProgress.completedAt, to)
@@ -171,7 +171,7 @@ function countActiveStudentsBetween(
  * All-time completion figures from enrollment completion timestamps. With no
  * enrollments there is no rate; with no completions there is no average.
  */
-function completionStats(instructorId: number) {
+function completionStats(scope: CourseScope) {
   const rows = db
     .select({
       enrolledAt: enrollments.enrolledAt,
@@ -179,7 +179,7 @@ function completionStats(instructorId: number) {
     })
     .from(enrollments)
     .innerJoin(courses, eq(enrollments.courseId, courses.id))
-    .where(reportableCoursesOf(instructorId))
+    .where(scope)
     .all();
   const durations = rows.flatMap((row) =>
     row.completedAt
@@ -194,28 +194,36 @@ function completionStats(instructorId: number) {
   };
 }
 
+/** The instructor's published and archived courses, by title. */
+function reportableCourses(instructorId: number) {
+  return db
+    .select({ id: courses.id, title: courses.title })
+    .from(courses)
+    .where(reportableCoursesOf(instructorId))
+    .orderBy(asc(courses.title), asc(courses.id))
+    .all();
+}
+
 export function getInstructorOverview(
   instructorId: number,
   period: Period,
   now: Date
 ) {
+  const scope = reportableCoursesOf(instructorId);
   const window = getPeriodWindow(
     period,
     now,
-    period === "all"
-      ? earliestPurchaseDate(reportableCoursesOf(instructorId))
-      : null
+    period === "all" ? earliestPurchaseDate(scope) : null
   );
-  const current = purchasesBetween(instructorId, window);
+  const current = purchasesBetween(scope, window);
   const activity = getActivityWindows(now);
+  // "All time" counts every enrollment, not just those since the first sale.
+  const enrollmentWindow =
+    period === "all" ? { start: new Date(0), end: window.end } : window;
   const newEnrollments: PeriodComparison = {
-    // "All time" counts every enrollment, not just those since the first sale.
-    current: countEnrollmentsBetween(
-      instructorId,
-      period === "all" ? { start: new Date(0), end: window.end } : window
-    ),
+    current: countEnrollmentsBetween(scope, enrollmentWindow),
     previous: window.previous
-      ? countEnrollmentsBetween(instructorId, window.previous)
+      ? countEnrollmentsBetween(scope, window.previous)
       : null,
   };
   return {
@@ -223,17 +231,28 @@ export function getInstructorOverview(
     revenue: {
       current: sumAmounts(current),
       previous: window.previous
-        ? sumAmounts(purchasesBetween(instructorId, window.previous))
+        ? sumAmounts(purchasesBetween(scope, window.previous))
         : null,
     },
     newEnrollments,
     activeStudents: {
-      current: countActiveStudentsBetween(instructorId, activity.current),
-      previous: countActiveStudentsBetween(instructorId, activity.previous),
+      current: countActiveStudentsBetween(scope, activity.current),
+      previous: countActiveStudentsBetween(scope, activity.previous),
     },
-    ...completionStats(instructorId),
+    ...completionStats(scope),
     grouping: window.grouping,
     series: bucketRevenue(window, current),
+    // One row per course, each figure defined exactly as its card is.
+    courses: reportableCourses(instructorId).map((course) => {
+      const courseScope = eq(courses.id, course.id);
+      return {
+        ...course,
+        revenue: sumAmounts(purchasesBetween(courseScope, window)),
+        newEnrollments: countEnrollmentsBetween(courseScope, enrollmentWindow),
+        completionRate: completionStats(courseScope).completionRate,
+        activeStudents: countActiveStudentsBetween(courseScope, activity.current),
+      };
+    }),
   };
 }
 

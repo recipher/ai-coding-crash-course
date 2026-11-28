@@ -494,6 +494,123 @@ describe("getInstructorOverview", () => {
     });
   });
 
+  describe("per-course rows", () => {
+    it("lists each published and archived course, leaving out drafts and other instructors' courses", () => {
+      const archived = addCourse({ title: "Archived Course", status: schema.CourseStatus.Archived });
+      addCourse({ title: "Draft Course", status: schema.CourseStatus.Draft });
+      addOtherInstructorsCourse();
+
+      const overview = getInstructorOverview(base.instructor.id, "30d", NOW);
+
+      expect(overview.courses.map((c) => [c.id, c.title])).toEqual([
+        [archived.id, "Archived Course"],
+        [base.course.id, "Test Course"],
+      ]);
+    });
+
+    it("gives each course its own revenue for the period, and $0 for a free course", () => {
+      addCourse({ title: "Free Course", price: 0 });
+      const other = addCourse({ title: "Other Course" });
+      // 30d from NOW is [2026-05-17T00:00Z, 2026-06-16T00:00Z).
+      addPurchase(base.course.id, 5000, "2026-05-17T00:00:00.000Z");
+      addPurchase(base.course.id, 2500, "2026-06-15T23:59:59.999Z");
+      addPurchase(base.course.id, 9999, "2026-05-16T23:59:59.999Z"); // before the period
+      addPurchase(other.id, 1000, "2026-06-01T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, "30d", NOW);
+
+      expect(
+        overview.courses.map((c) => [c.title, c.revenue])
+      ).toEqual([
+        ["Free Course", 0],
+        ["Other Course", 1000],
+        ["Test Course", 7500],
+      ]);
+    });
+
+    it("gives each course its own new enrollments for the period", () => {
+      const other = addCourse({ title: "Other Course" });
+      addEnrollment(base.course.id, "2026-05-17T00:00:00.000Z");
+      addEnrollment(base.course.id, "2026-06-15T23:59:59.999Z");
+      addEnrollment(base.course.id, "2026-05-16T23:59:59.999Z"); // before the period
+      addEnrollment(other.id, "2026-06-01T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, "30d", NOW);
+
+      expect(overview.courses.map((c) => [c.title, c.newEnrollments])).toEqual([
+        ["Other Course", 1],
+        ["Test Course", 2],
+      ]);
+    });
+
+    it("counts every enrollment for all time, even before the first sale", () => {
+      addPurchase(base.course.id, 5000, "2026-01-10T00:00:00.000Z");
+      addEnrollment(base.course.id, "2020-01-01T00:00:00.000Z");
+      addEnrollment(base.course.id, "2026-06-01T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, "all", NOW);
+
+      expect(overview.courses[0].newEnrollments).toBe(2);
+    });
+
+    it("gives each course its all-time completion rate, and none for a course with no enrollments", () => {
+      addCourse({ title: "Empty Course" });
+      const other = addCourse({ title: "Other Course" });
+      addEnrollment(base.course.id, "2020-01-01T00:00:00.000Z", "2020-01-03T00:00:00.000Z");
+      addEnrollment(base.course.id, "2026-06-10T00:00:00.000Z");
+      addEnrollment(base.course.id, "2026-06-11T00:00:00.000Z");
+      addEnrollment(base.course.id, "2026-06-12T00:00:00.000Z", "2026-06-13T00:00:00.000Z");
+      addEnrollment(other.id, "2026-06-10T00:00:00.000Z");
+
+      const overview = getInstructorOverview(base.instructor.id, "7d", NOW);
+
+      expect(overview.courses.map((c) => [c.title, c.completionRate])).toEqual([
+        ["Empty Course", null],
+        ["Other Course", 0],
+        ["Test Course", 0.5],
+      ]);
+    });
+
+    it("gives each course its active students in the last 7 days, whatever the period", () => {
+      const other = addCourse({ title: "Other Course" });
+      const lesson = addLesson(base.course.id);
+      const otherLesson = addLesson(other.id);
+      const both = addStudent();
+      addWatchEvent(both.id, lesson.id, "2026-06-14T10:00:00.000Z");
+      addLessonCompletion(both.id, lesson.id, "2026-06-14T11:00:00.000Z");
+      addWatchEvent(both.id, otherLesson.id, "2026-06-14T12:00:00.000Z");
+      addLessonCompletion(addStudent().id, lesson.id, "2026-06-08T15:30:00.000Z"); // first instant
+      addWatchEvent(addStudent().id, lesson.id, "2026-06-08T15:29:59.999Z"); // just before
+
+      const overview = getInstructorOverview(base.instructor.id, "12m", NOW);
+
+      expect(overview.courses.map((c) => [c.title, c.activeStudents])).toEqual([
+        ["Other Course", 1],
+        ["Test Course", 2],
+      ]);
+    });
+
+    it("reports every figure for archived and free courses", () => {
+      for (const course of [
+        addCourse({ title: "Archived Course", status: schema.CourseStatus.Archived }),
+        addCourse({ title: "Free Course", price: 0 }),
+      ]) {
+        const lesson = addLesson(course.id);
+        const student = addStudent();
+        addEnrollment(course.id, "2026-06-10T00:00:00.000Z", "2026-06-11T00:00:00.000Z", student.id);
+        addEnrollment(course.id, "2026-06-12T00:00:00.000Z");
+        addWatchEvent(student.id, lesson.id, "2026-06-14T00:00:00.000Z");
+      }
+
+      const overview = getInstructorOverview(base.instructor.id, "30d", NOW);
+
+      expect(overview.courses.slice(0, 2)).toEqual([
+        expect.objectContaining({ title: "Archived Course", revenue: 0, newEnrollments: 2, completionRate: 0.5, activeStudents: 1 }),
+        expect.objectContaining({ title: "Free Course", revenue: 0, newEnrollments: 2, completionRate: 0.5, activeStudents: 1 }),
+      ]);
+    });
+  });
+
   describe("empty states", () => {
     it("flags an instructor whose only courses are drafts as having nothing to report", () => {
       testDb
