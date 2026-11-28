@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, lt, sql, type SQL } from "drizzle-orm";
 import { db } from "~/db";
 import {
   coupons,
@@ -89,12 +89,16 @@ function hasReportableCourses(instructorId: number) {
   return row !== undefined;
 }
 
-function earliestPurchaseDate(instructorId: number): Date | null {
+/**
+ * The first purchase matching `scope` (a condition on purchases and their
+ * course), which anchors the "all time" window. Null when there is none.
+ */
+function earliestPurchaseDate(scope: SQL | undefined): Date | null {
   const row = db
     .select({ first: sql<string | null>`min(${purchases.createdAt})` })
     .from(purchases)
     .innerJoin(courses, eq(purchases.courseId, courses.id))
-    .where(reportableCoursesOf(instructorId))
+    .where(scope)
     .get();
   return row?.first ? new Date(row.first) : null;
 }
@@ -198,7 +202,9 @@ export function getInstructorOverview(
   const window = getPeriodWindow(
     period,
     now,
-    period === "all" ? earliestPurchaseDate(instructorId) : null
+    period === "all"
+      ? earliestPurchaseDate(reportableCoursesOf(instructorId))
+      : null
   );
   const current = purchasesBetween(instructorId, window);
   const activity = getActivityWindows(now);
@@ -385,15 +391,6 @@ function quizPassRates(courseId: number) {
   });
 }
 
-function earliestCoursePurchaseDate(courseId: number): Date | null {
-  const row = db
-    .select({ first: sql<string | null>`min(${purchases.createdAt})` })
-    .from(purchases)
-    .where(eq(purchases.courseId, courseId))
-    .get();
-  return row?.first ? new Date(row.first) : null;
-}
-
 /**
  * The course's purchases in the period grouped by buyer country, highest
  * revenue first. A team purchase is one row, so it counts once at its full
@@ -403,7 +400,9 @@ function revenueByCountry(courseId: number, period: Period, now: Date) {
   const { start, end } = getPeriodWindow(
     period,
     now,
-    period === "all" ? earliestCoursePurchaseDate(courseId) : null
+    period === "all"
+      ? earliestPurchaseDate(eq(purchases.courseId, courseId))
+      : null
   );
 
   const byCountry = db
