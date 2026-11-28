@@ -1,4 +1,4 @@
-import { eq, and, or, sql, desc } from "drizzle-orm";
+import { eq, and, or, sql, desc, isNull } from "drizzle-orm";
 import { db } from "~/db";
 import {
   lessonProgress,
@@ -57,29 +57,51 @@ export function getLessonProgressForCourse(userId: number, courseId: number) {
 
 export function markLessonComplete(userId: number, lessonId: number) {
   const existing = getLessonProgress(userId, lessonId);
+  const completedAt = new Date().toISOString();
 
-  if (existing) {
-    return db
-      .update(lessonProgress)
-      .set({
-        status: LessonProgressStatus.Completed,
-        completedAt: new Date().toISOString(),
-      })
-      .where(eq(lessonProgress.id, existing.id))
-      .returning()
-      .get();
+  const progress = existing
+    ? db
+        .update(lessonProgress)
+        .set({ status: LessonProgressStatus.Completed, completedAt })
+        .where(eq(lessonProgress.id, existing.id))
+        .returning()
+        .get()
+    : db
+        .insert(lessonProgress)
+        .values({
+          userId,
+          lessonId,
+          status: LessonProgressStatus.Completed,
+          completedAt,
+        })
+        .returning()
+        .get();
+
+  const lessonCourse = db
+    .select({ courseId: modules.courseId })
+    .from(lessons)
+    .innerJoin(modules, eq(lessons.moduleId, modules.id))
+    .where(eq(lessons.id, lessonId))
+    .get();
+
+  if (
+    lessonCourse &&
+    getCompletedLessonCount(userId, lessonCourse.courseId) ===
+      getTotalLessonCount(lessonCourse.courseId)
+  ) {
+    db.update(enrollments)
+      .set({ completedAt })
+      .where(
+        and(
+          eq(enrollments.userId, userId),
+          eq(enrollments.courseId, lessonCourse.courseId),
+          isNull(enrollments.completedAt)
+        )
+      )
+      .run();
   }
 
-  return db
-    .insert(lessonProgress)
-    .values({
-      userId,
-      lessonId,
-      status: LessonProgressStatus.Completed,
-      completedAt: new Date().toISOString(),
-    })
-    .returning()
-    .get();
+  return progress;
 }
 
 export function markLessonInProgress(userId: number, lessonId: number) {
@@ -280,4 +302,54 @@ export function getRecentlyProgressedCourses(
     .orderBy(desc(sql`max(${lessonProgress.id})`))
     .limit(limit)
     .all();
+}
+
+// One-off repair for enrollments whose course was finished before
+// markLessonComplete started setting completedAt. Dates each completion at the
+// user's latest lesson completion in the course. Returns the number updated;
+// enrollments that already have completedAt are left alone, so re-runs are safe.
+export function backfillEnrollmentCompletions() {
+  const pending = db
+    .select({
+      id: enrollments.id,
+      userId: enrollments.userId,
+      courseId: enrollments.courseId,
+    })
+    .from(enrollments)
+    .where(isNull(enrollments.completedAt))
+    .all();
+
+  let updated = 0;
+
+  for (const enrollment of pending) {
+    const lessonIds = getCourseLessonIds(enrollment.courseId);
+    if (lessonIds.length === 0) continue;
+
+    const completed = db
+      .select({
+        count: sql<number>`count(*)`,
+        latest: sql<string | null>`max(${lessonProgress.completedAt})`,
+      })
+      .from(lessonProgress)
+      .where(
+        and(
+          eq(lessonProgress.userId, enrollment.userId),
+          eq(lessonProgress.status, LessonProgressStatus.Completed),
+          or(...lessonIds.map((id) => eq(lessonProgress.lessonId, id)))!
+        )
+      )
+      .get();
+
+    if (completed?.count !== lessonIds.length || !completed.latest) continue;
+
+    db.update(enrollments)
+      .set({ completedAt: completed.latest })
+      .where(
+        and(eq(enrollments.id, enrollment.id), isNull(enrollments.completedAt))
+      )
+      .run();
+    updated++;
+  }
+
+  return updated;
 }
